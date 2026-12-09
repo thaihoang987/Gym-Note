@@ -4009,8 +4009,7 @@ function FreeTrainingSection({ title, items, empty, onStart }) {
         {items.map((item) => {
           const thumbs = (item.exercises || []).slice(0, 4);
           return (
-            <div key={item.id} className="flex items-stretch gap-2">
-            <button className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white p-3 text-left" onClick={() => onStart(item)}>
+            <button key={item.id} className="rounded-lg border border-slate-200 bg-white p-3 text-left" onClick={() => onStart(item)}>
               <div className="flex items-center gap-3">
                 <img src={exerciseAutoMediaUrl(thumbs[0])} className="h-14 w-14 rounded-md bg-slate-50 object-contain ring-1 ring-slate-200" />
                 <div className="min-w-0 flex-1">
@@ -4022,10 +4021,6 @@ function FreeTrainingSection({ title, items, empty, onStart }) {
                 </div>
               </div>
             </button>
-            {(item.exercises || []).length > 0 && (
-              <QuickViewButton title={item.name} exercises={item.exercises || (item.groups || []).flatMap((g) => g.exercises || [])} className="grid w-11 shrink-0 place-items-center rounded-lg border border-slate-200 bg-white text-slate-600 active:scale-95" />
-            )}
-            </div>
           );
         })}
       </div>
@@ -4913,97 +4908,6 @@ function exerciseAutoMediaUrl(exercise) {
   return exercise?.gifUrl || exercise?.imageUrl || '';
 }
 
-// GifQuickViewer — lướt nhanh GIF các bài trong nhóm, ảnh to toàn màn hình
-function GifQuickViewer({ title, exercises, startIndex = 0, onClose }) {
-  const t = useLang();
-  const list = useMemo(() => (exercises || []).filter((exercise) => exerciseAutoMediaUrl(exercise)), [exercises]);
-  const scroller = React.useRef(null);
-  const [index, setIndex] = useState(Math.min(startIndex, Math.max(0, list.length - 1)));
-
-  const goTo = (next, smooth = true) => {
-    const el = scroller.current;
-    if (!el || !list.length) return;
-    const clamped = Math.max(0, Math.min(list.length - 1, next));
-    el.scrollTo({ left: clamped * el.clientWidth, behavior: smooth ? 'smooth' : 'auto' });
-    setIndex(clamped);
-  };
-
-  useEffect(() => {
-    goTo(index, false);
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const onKey = (event) => {
-      if (event.key === 'Escape') onClose();
-      if (event.key === 'ArrowRight') goTo(scroller.current ? Math.round(scroller.current.scrollLeft / scroller.current.clientWidth) + 1 : 0);
-      if (event.key === 'ArrowLeft') goTo(scroller.current ? Math.round(scroller.current.scrollLeft / scroller.current.clientWidth) - 1 : 0);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => { document.body.style.overflow = previousOverflow; window.removeEventListener('keydown', onKey); };
-  }, []);
-
-  const handleScroll = () => {
-    const el = scroller.current;
-    if (!el || !el.clientWidth) return;
-    const next = Math.round(el.scrollLeft / el.clientWidth);
-    if (next !== index) setIndex(next);
-  };
-
-  const current = list[index];
-  return createPortal(
-    <div style={{ position: 'fixed', inset: 0, zIndex: 10050, background: '#0b1220', display: 'flex', flexDirection: 'column' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '0.75rem 1rem', color: '#fff', paddingTop: 'max(0.75rem, env(safe-area-inset-top))' }}>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <p style={{ fontWeight: 900, fontSize: '1rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</p>
-          <p style={{ fontSize: '0.8rem', fontWeight: 700, color: '#94a3b8' }}>{list.length ? `${index + 1} / ${list.length}` : ''}</p>
-        </div>
-        <button onClick={onClose} aria-label="Close" style={{ width: 40, height: 40, borderRadius: 999, background: 'rgba(255,255,255,0.14)', color: '#fff', display: 'grid', placeItems: 'center' }}><X size={20} /></button>
-      </div>
-      {list.length === 0 ? (
-        <div style={{ flex: 1, display: 'grid', placeItems: 'center', color: '#94a3b8', fontWeight: 700 }}>{t('quick_view_empty')}</div>
-      ) : (
-        <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
-          <div ref={scroller} onScroll={handleScroll} style={{ display: 'flex', height: '100%', overflowX: 'auto', scrollSnapType: 'x mandatory', scrollbarWidth: 'none', WebkitOverflowScrolling: 'touch' }}>
-            {list.map((exercise, i) => (
-              <div key={`${exercise.id}-${i}`} style={{ flex: '0 0 100%', scrollSnapAlign: 'center', scrollSnapStop: 'always', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '0 0.75rem', minWidth: 0 }}>
-                {Math.abs(i - index) <= 2 && (
-                  <>
-                    <img
-                      src={exerciseAutoMediaUrl(exercise)}
-                      alt={exercise.name}
-                      onError={(e) => { const fb = exercise.imageUrl && e.target.src !== exercise.imageUrl ? exercise.imageUrl : null; if (fb) e.target.src = fb; }}
-                      style={{ width: '100%', maxWidth: 640, maxHeight: '62vh', objectFit: 'contain', borderRadius: 16, background: '#fff' }}
-                    />
-                    <p style={{ marginTop: 14, color: '#fff', fontWeight: 900, fontSize: '1.15rem', textAlign: 'center' }}>{exerciseDisplayName(exercise, {})}</p>
-                    <p style={{ marginTop: 4, color: '#94a3b8', fontWeight: 700, fontSize: '0.85rem', textAlign: 'center' }}>{[exercise.target, exercise.equipment].filter(Boolean).join(' · ')}</p>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-          {index > 0 && <button onClick={() => goTo(index - 1)} aria-label="Prev" style={{ position: 'absolute', left: 8, top: '40%', width: 44, height: 44, borderRadius: 999, background: 'rgba(255,255,255,0.18)', color: '#fff', display: 'grid', placeItems: 'center' }}><ChevronLeft size={24} /></button>}
-          {index < list.length - 1 && <button onClick={() => goTo(index + 1)} aria-label="Next" style={{ position: 'absolute', right: 8, top: '40%', width: 44, height: 44, borderRadius: 999, background: 'rgba(255,255,255,0.18)', color: '#fff', display: 'grid', placeItems: 'center' }}><ChevronRight size={24} /></button>}
-        </div>
-      )}
-      <p style={{ padding: '0.5rem 1rem calc(0.75rem + env(safe-area-inset-bottom))', textAlign: 'center', color: '#64748b', fontSize: '0.75rem', fontWeight: 700 }}>{current ? t('quick_view_hint') : ''}</p>
-    </div>,
-    document.body
-  );
-}
-
-// Nút nhỏ mở GifQuickViewer cho 1 nhóm / routine (tự giữ state)
-function QuickViewButton({ title, exercises, className = '', children }) {
-  const t = useLang();
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button type="button" className={className} title={t('quick_view')} onClick={(event) => { event.stopPropagation(); setOpen(true); }}>
-        {children || <Images size={16} />}
-      </button>
-      {open && <GifQuickViewer title={title} exercises={exercises} onClose={() => setOpen(false)} />}
-    </>
-  );
-}
-
 // GifThumb — thumbnail play GIF. autoplay=true luôn chạy GIF
 function GifThumb({ exercise, className = 'h-12 w-12', rounded = 'rounded', bg = 'bg-white', autoplay = false }) {
   const [playing, setPlaying] = useState(autoplay);
@@ -5277,7 +5181,6 @@ function ExerciseLibrary({ userId, settings }) {
   const [visibleCount, setVisibleCount] = useState(60);
   const [previewGifId, setPreviewGifId] = useState(null);
   const [pinnedGifIds, setPinnedGifIds] = useState(() => new Set());
-  const [quickViewOpen, setQuickViewOpen] = useState(false);
 
   const refreshLibrary = async () => {
     await syncPendingBeforeCatalogLoad(userId);
@@ -5505,17 +5408,6 @@ function ExerciseLibrary({ userId, settings }) {
           {t('lib_show_more', Math.min(60, items.length - visibleCount), visibleCount, items.length)}
         </button>
       )}
-      {items.length > 0 && (
-        <button
-          type="button"
-          onClick={() => setQuickViewOpen(true)}
-          style={{ position: 'fixed', left: '50%', transform: 'translateX(-50%)', bottom: 'calc(5.25rem + env(safe-area-inset-bottom))', zIndex: 9000 }}
-          className="flex items-center gap-2 rounded-full bg-[#f05a28] px-5 py-3 text-sm font-black text-white shadow-lg active:scale-95"
-        >
-          <Images size={18} /> {t('quick_view')}{target ? ` · ${target}` : ''}
-        </button>
-      )}
-      {quickViewOpen && <GifQuickViewer title={target || t('lib_all')} exercises={items} onClose={() => setQuickViewOpen(false)} />}
     </section>
   );
 }
@@ -6120,11 +6012,6 @@ function Builder({ userId, boot, onStart, onChanged }) {
               </div>
               {editingGroupId !== group.id && (
                 <>
-                  <QuickViewButton
-                    title={group.name}
-                    exercises={group.exercises || []}
-                    className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-slate-100 text-slate-600 transition-all hover:bg-slate-200 active:scale-95"
-                  />
                   <button
                     onClick={() => startEditGroup(group)}
                     className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-slate-100 text-slate-600 transition-all hover:bg-slate-200 active:scale-95"
