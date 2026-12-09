@@ -590,13 +590,37 @@ function addToOfflineQueue(userId, entry) {
   // Cache đã được optimistic update bởi caller (optimisticDeleteSession/optimisticCompleteSession).
   return entry.sessionId || entry.tempId;
 }
-async function flushOfflineQueue(userId) {
+// Chỉ cho một lần flush chạy tại một thời điểm (cả giữa các tab) để không gửi trùng set/buổi tập
+const flushInFlight = new Map();
+function flushOfflineQueue(userId) {
+  const key = String(userId);
+  if (flushInFlight.has(key)) return flushInFlight.get(key);
+  const run = () => flushOfflineQueueOnce(userId);
+  const task = (typeof navigator !== 'undefined' && navigator.locks?.request
+    ? navigator.locks.request(`gym-flush-${key}`, run)
+    : run()
+  ).finally(() => flushInFlight.delete(key));
+  flushInFlight.set(key, task);
+  return task;
+}
+
+async function flushOfflineQueueOnce(userId) {
   const queue = getOfflineQueue(userId);
   if (!queue.length) return 0;
   const failed = [];
+  const failedOriginalKeys = [];
   const localSessionIds = new Set(queue.filter((entry) => entry.type === 'createSession').map((entry) => Number(entry.sessionId)));
   const sessionIdMap = new Map();
   const groupIdMap = new Map();
+  const remapEntry = (entry) => {
+    const mappedSessionId = sessionIdMap.get(Number(entry.sessionId));
+    const mappedGroupId = groupIdMap.get(String(entry.groupId));
+    return {
+      ...entry,
+      ...(mappedSessionId ? { sessionId: mappedSessionId } : {}),
+      ...(mappedGroupId ? { groupId: mappedGroupId } : {})
+    };
+  };
   for (const entry of queue) {
     try {
       if (entry.type === 'deleteGroup') {
@@ -657,7 +681,7 @@ async function flushOfflineQueue(userId) {
       } else if (entry.type === 'log') {
         const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
         if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) throw new Error('Offline session has not synced yet');
-        await api(`/api/sessions/${sessionId}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
+        await api(`/api/sessions/${sessionId}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
       } else if (entry.type === 'logUpdate') {
         // logId is always a real, already-synced id here — edits made before a set finished
         // syncing are folded into its 'log' entry instead (see addToOfflineQueue).
@@ -675,16 +699,18 @@ async function flushOfflineQueue(userId) {
       }
     } catch (error) {
       if (isStaleOfflineQueueError(error)) continue;
-      const mappedSessionId = sessionIdMap.get(Number(entry.sessionId));
-      const mappedGroupId = groupIdMap.get(String(entry.groupId));
-      failed.push({
-        ...entry,
-        ...(mappedSessionId ? { sessionId: mappedSessionId } : {}),
-        ...(mappedGroupId ? { groupId: mappedGroupId } : {})
-      });
+      failed.push(remapEntry(entry));
+      failedOriginalKeys.push(JSON.stringify(entry));
     }
   }
-  saveOfflineQueue(userId, failed);
+  // Giữ lại cả những mục được thêm vào hàng đợi trong lúc đang flush (trước đây bị ghi đè mất),
+  // và đổi id offline -> id thật cho chúng giống như mục thất bại
+  const snapshotKeys = new Set(queue.map((entry) => JSON.stringify(entry)));
+  const currentQueue = getOfflineQueue(userId);
+  const currentKeys = new Set(currentQueue.map((entry) => JSON.stringify(entry)));
+  const stillPresentFailed = failed.filter((_, i) => currentKeys.has(failedOriginalKeys[i]));
+  const addedDuringFlush = currentQueue.filter((entry) => !snapshotKeys.has(JSON.stringify(entry))).map(remapEntry);
+  saveOfflineQueue(userId, [...stillPresentFailed, ...addedDuringFlush]);
   if (failed.length !== queue.length) {
     clearWorkoutApiCaches(userId);
     // Sync xong → fetch lại để gymStore replace tempId bằng realId + clear pending markers

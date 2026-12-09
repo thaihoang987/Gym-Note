@@ -2230,11 +2230,16 @@ app.post('/api/sessions/:id/logs', (req, res) => {
     throw error;
   }
   const weightUnit = ['kg', 'lb'].includes(req.body.weightUnit) ? req.body.weightUnit : 'kg';
+  const clientId = req.body.clientId ? String(req.body.clientId).slice(0, 80) : null;
+  if (clientId) {
+    const duplicate = one('SELECT id, set_index FROM workout_logs WHERE user_id = ? AND client_id = ?', [userId, clientId]);
+    if (duplicate) return res.status(200).json({ id: duplicate.id, setIndex: duplicate.set_index, duplicate: true });
+  }
   const setIndex = one('SELECT COALESCE(MAX(set_index), 0) + 1 AS next_set FROM workout_logs WHERE session_id = ? AND exercise_id = ?', [sessionId, req.body.exerciseId]).next_set;
   const result = db.prepare(`
-    INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(sessionId, userId, req.body.exerciseId, setIndex, Number(req.body.weightKg || 0), weightUnit, Number(req.body.reps || 0), JSON.stringify(metrics));
+    INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, client_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(sessionId, userId, req.body.exerciseId, setIndex, Number(req.body.weightKg || 0), weightUnit, Number(req.body.reps || 0), JSON.stringify(metrics), clientId);
   if (req.body.isSuperset) {
     db.prepare('UPDATE workout_sessions SET used_superset = 1 WHERE id = ? AND user_id = ?').run(sessionId, userId);
   }
@@ -2731,6 +2736,8 @@ function importBackupData(userId, backup) {
   }
   // Bỏ qua data.user (tên/avatar/pass) — giữ nguyên thông tin user hiện tại
   const settingColumns = new Set(all('PRAGMA table_info(user_settings)').map((col) => col.name));
+  // Chỉ nhận bản ghi con khi bản ghi cha thuộc về chính user đang import (tránh ghi đè dữ liệu người khác)
+  const owns = (table, id) => id !== null && id !== undefined && Boolean(one(`SELECT 1 AS ok FROM ${table} WHERE id = ? AND user_id = ?`, [id, userId]));
   const tx = db.transaction(() => {
     restoreUploadedFiles(data.uploads);
     if (data.user) {
@@ -2762,21 +2769,26 @@ function importBackupData(userId, backup) {
       db.prepare('INSERT OR IGNORE INTO custom_groups (id, user_id, name, icon, color_hex, created_at, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(group.id, userId, group.name, group.icon || '\u{1F4AA}', group.color_hex || '#78e0a6', group.created_at, group.order_index ?? 1, group.is_superset || 0, group.superset_rounds || 1);
     }
     for (const item of data.groupExercises || []) {
+      if (!owns('custom_groups', item.group_id)) continue;
       db.prepare('INSERT OR IGNORE INTO group_exercises (id, group_id, exercise_id, icon, order_index) VALUES (?, ?, ?, ?, ?)').run(item.id, item.group_id, item.exercise_id, item.icon || '🏋️', item.order_index || 1);
     }
     for (const routine of data.routines || []) {
       db.prepare('INSERT OR IGNORE INTO routines (id, user_id, name, color_hex, created_at, order_index) VALUES (?, ?, ?, ?, ?, ?)').run(routine.id, userId, routine.name, routine.color_hex || '#c8ff2e', routine.created_at, routine.order_index ?? 1);
     }
     for (const item of data.routineGroups || []) {
+      if (!owns('routines', item.routine_id) || !owns('custom_groups', item.group_id)) continue;
       db.prepare('INSERT OR IGNORE INTO routine_groups (id, routine_id, group_id, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?, ?)').run(item.id, item.routine_id, item.group_id, item.order_index || 1, item.is_superset || 0, item.superset_rounds || 1);
     }
     for (const rule of data.scheduleRules || []) {
+      if (!owns('routines', rule.routine_id)) continue;
       db.prepare('INSERT OR IGNORE INTO routine_schedule_rules (id, user_id, routine_id, mode, day_of_week, order_index) VALUES (?, ?, ?, ?, ?, ?)').run(rule.id, userId, rule.routine_id, rule.mode, rule.day_of_week, rule.order_index);
     }
     for (const session of data.sessions || []) {
+      if ((session.routine_id != null && !owns('routines', session.routine_id)) || (session.group_id != null && !owns('custom_groups', session.group_id))) continue;
       db.prepare('INSERT OR IGNORE INTO workout_sessions (id, user_id, routine_id, group_id, schedule_mode, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(session.id, userId, session.routine_id, session.group_id, session.schedule_mode, session.status, session.started_at, session.completed_at);
     }
     for (const log of data.logs || []) {
+      if (!owns('workout_sessions', log.session_id)) continue;
       db.prepare('INSERT OR IGNORE INTO workout_logs (id, session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(log.id, log.session_id, userId, log.exercise_id, log.set_index, log.weight_kg, log.weight_unit || 'kg', log.reps, JSON.stringify(normalizeMetrics(log.metrics_json || log.metrics || {})), log.completed_at);
     }
     for (const note of data.exerciseNotes || []) {

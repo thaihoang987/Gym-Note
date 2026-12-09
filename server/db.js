@@ -377,6 +377,11 @@ export function migrate() {
   if (!hasColumn('workout_logs', 'metrics_json')) {
     db.exec("ALTER TABLE workout_logs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'");
   }
+  if (!hasColumn('workout_logs', 'client_id')) {
+    db.exec('ALTER TABLE workout_logs ADD COLUMN client_id TEXT');
+  }
+  // client_id do máy khách gửi khi đồng bộ offline: gửi lại cùng một set (mất phản hồi, retry) không tạo bản ghi trùng
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_client ON workout_logs(user_id, client_id) WHERE client_id IS NOT NULL');
   if (!hasColumn('exercise_notes', 'weight_mode')) {
     db.exec("ALTER TABLE exercise_notes ADD COLUMN weight_mode TEXT NOT NULL DEFAULT 'KG'");
   }
