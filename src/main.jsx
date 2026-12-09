@@ -2298,6 +2298,19 @@ async function downloadAuthed(path, fallbackName = 'download') {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
+// Ảnh/GIF lỗi (mất mạng, file thiếu): thử lần lượt gifUrl rồi imageUrl, mỗi nguồn đúng một lần.
+// Trước đây so sánh e.target.src (URL tuyệt đối) với gifUrl (đường dẫn tương đối) nên luôn "khác"
+// và ảnh lỗi bị gán lại src vô hạn, hàng nghìn request khi offline.
+function handleExerciseMediaError(event, exercise, { hideOnFail = false } = {}) {
+  const img = event.currentTarget;
+  const tried = new Set((img.dataset.triedMedia || '').split('|').filter(Boolean));
+  tried.add(img.getAttribute('src') || '');
+  img.dataset.triedMedia = [...tried].join('|');
+  const next = [exercise.gifUrl, exercise.imageUrl].find((url) => url && !tried.has(url));
+  if (next) img.src = next;
+  else if (hideOnFail) img.style.display = 'none';
+}
+
 async function api(path, options = {}) {
   const isGet = !options.method || options.method === 'GET';
   const method = (options.method || 'GET').toUpperCase();
@@ -2916,6 +2929,23 @@ function App() {
       }
     }).catch(() => {});
   }, [isServerOnline, user?.id]);
+
+  // Tự thử đồng bộ lại định kỳ khi còn mục chờ: trạng thái "online" có thể không bao giờ đổi
+  // (server rớt ngắn, báo offline chậm) nên không thể chỉ dựa vào sự kiện offline→online
+  useEffect(() => {
+    if (!user?.id) return undefined;
+    const uid = user.id;
+    const timer = setInterval(async () => {
+      if (document.hidden || !getOfflineQueue(uid).length) return;
+      if (!(await checkServerAvailable(2000))) return;
+      const synced = await flushOfflineQueue(uid).catch(() => 0);
+      if (synced > 0) {
+        cleanupStalePendingStore(uid);
+        setRefresh((v) => v + 1);
+      }
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [user?.id]);
 
   const cachedBoot = useMemo(() => {
     if (!user?.id) return null;
@@ -5447,11 +5477,7 @@ function ExerciseLibrary({ userId, settings }) {
                     src={isPlayingGif && exercise.displayMedia !== 'image' ? exercise.gifUrl || exerciseMediaUrl(exercise) : exerciseMediaUrl(exercise)}
                     alt={exercise.name}
                     loading={isPlayingGif ? 'eager' : 'lazy'}
-                    onError={(e) => {
-                      const fallback = exercise.gifUrl && e.target.src !== exercise.gifUrl ? exercise.gifUrl
-                        : (exercise.imageUrl && e.target.src !== exercise.imageUrl ? exercise.imageUrl : null);
-                      if (fallback) e.target.src = fallback;
-                    }}
+                    onError={(e) => handleExerciseMediaError(e, exercise)}
                   />
                 </div>
               ) : (
@@ -6982,7 +7008,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     if (!exercise) return;
     let cancelled = false;
     const requestedExerciseId = String(exercise.id);
-    api(`/api/sessions/${workout.sessionId}/exercises/${requestedExerciseId}/sets?userId=${userId}`).then((payload) => {
+    const applyPayload = (payload) => {
       if (cancelled || String(payload.exerciseId || requestedExerciseId) !== requestedExerciseId) return;
       setPreviousSets(payload.previous || []);
       setAllTimePR(Number(payload.allTimePR || 0));
@@ -7046,7 +7072,18 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
         const seed = Array.from({ length: target }, (_, index) => buildDraftSet(index + 1));
         setSets(seed);
       }
-    });
+    };
+    api(`/api/sessions/${workout.sessionId}/exercises/${requestedExerciseId}/sets?userId=${userId}`)
+      .then(applyPayload)
+      .catch(() => {
+        // Buổi tập tạo khi offline (id tạm) hoặc chưa có cache: không có dữ liệu từ server nên
+        // dựng bộ set mặc định, kèm các set đã ghi vào hàng đợi, để vẫn tập và ghi được
+        const queuedLogs = getOfflineQueue(userId)
+          .filter((entry) => entry.type === 'log' && Number(entry.sessionId) === Number(workout.sessionId) && String(entry.exerciseId) === requestedExerciseId)
+          .sort((a, b) => Number(a.setIndex) - Number(b.setIndex))
+          .map((entry) => ({ id: entry.localLogId, set_index: entry.setIndex, weight_kg: entry.weightKg, weight_unit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {} }));
+        applyPayload({ exerciseId: requestedExerciseId, previous: [], current: queuedLogs });
+      });
     return () => {
       cancelled = true;
     };
@@ -8139,12 +8176,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
                 src={paused || exercise.displayMedia === 'image' ? exerciseMediaUrl(exercise) : exerciseAutoMediaUrl(exercise)}
                 alt={exercise.name}
                 className="mx-auto h-[300px] max-h-[45vh] w-full max-w-xl object-contain md:h-[360px]"
-                onError={(e) => {
-                  const fallback = exercise.gifUrl && e.target.src !== exercise.gifUrl ? exercise.gifUrl
-                    : (exercise.imageUrl && e.target.src !== exercise.imageUrl ? exercise.imageUrl : null);
-                  if (fallback) e.target.src = fallback;
-                  else e.target.style.display = 'none';
-                }}
+                onError={(e) => handleExerciseMediaError(e, exercise, { hideOnFail: true })}
               />
             ) : (
               <div className="mx-auto grid h-[300px] max-h-[45vh] w-full max-w-xl place-items-center text-7xl md:h-[360px]">{exercise.customIcon || '🏋️'}</div>
