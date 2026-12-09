@@ -112,6 +112,7 @@
     detail_prev: 'Previous session', detail_no_prev: 'No previous data for this exercise.',
     detail_vs_prev: (delta_vol, delta_wt) => `vs last: volume ${delta_vol}, max ${delta_wt} kg`,
     // library
+    quick_view: 'Quick view', quick_view_hint: 'Swipe left/right to browse exercises.', quick_view_empty: 'No exercise images to show.',
     lib_search: 'Search exercises...', lib_all: 'All', lib_custom_tag: 'Custom', lib_gif_hint: 'Tap image to play GIF.',
     lib_gif_hint: 'Tap image to play GIF.',
     lib_add_custom: '+ Custom exercise', lib_add_to_group: 'Add to group',
@@ -468,6 +469,7 @@
     detail_improved: (n, total) => `${n}/${total} bài tốt hơn lần trước`,
     detail_prev: 'Lần trước', detail_no_prev: 'Chưa có lần tập trước cho bài này.',
     detail_vs_prev: (delta_vol, delta_wt) => `So với lần trước: volume ${delta_vol}, max ${delta_wt} kg`,
+    quick_view: 'Xem nhanh', quick_view_hint: 'Lướt trái/phải để xem các bài tập.', quick_view_empty: 'Không có ảnh bài tập để xem.',
     lib_search: 'Tìm bài tập...', lib_all: 'Tất cả', lib_custom_tag: 'Tự tạo', lib_gif_hint: 'Bấm vào hình để xem GIF.',
     lib_add_custom: '+ Bài tập riêng', lib_add_to_group: 'Thêm vào group',
     lib_show_more: (n, shown, total) => `Xem thêm ${n} bài (${shown}/${total})`,
