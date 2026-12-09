@@ -6579,6 +6579,7 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
   const scrollRef = React.useRef(null);
   const cardRefs = React.useRef([]);
   const [center, setCenter] = useState(index);
+  const [gifCenter, setGifCenter] = useState(index);
   const [width, setWidth] = useState(0);
   const cardW = Math.round(width * 0.25);
   const GROUP_COLORS = ['#0ea5e9', '#10b981', '#a855f7', '#eab308', '#ec4899', '#f05a28'];
@@ -6637,6 +6638,18 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
     return () => document.removeEventListener('pointerdown', onDown);
   }, [onClose]);
 
+  // GIF nặng: chỉ tải/phát GIF của bài đang ở giữa sau khi lướt dừng, các bài khác dùng ảnh tĩnh
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setGifCenter(center);
+      [center - 1, center + 1].forEach((n) => {
+        const url = exercises[n] && exerciseAutoMediaUrl(exercises[n]);
+        if (url) { const img = new Image(); img.src = url; }
+      });
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [center]);
+
   const groupStarts = useMemo(() => exercises.map((exercise, i) => i).filter((i) => i === 0 || groupKey(exercises[i]) !== groupKey(exercises[i - 1])), [exercises]);
   const curStart = [...groupStarts].reverse().find((i) => i <= center) ?? 0;
   const nextStart = groupStarts.find((i) => i > center);
@@ -6649,12 +6662,13 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
       <button
         type="button"
         disabled={!has}
+        title={label}
         onClick={() => has && scrollToIndex(target, true)}
         aria-label={dir === 'prev' ? 'Previous group' : 'Next group'}
-        style={{ flex: '0 0 auto', maxWidth: 92, display: 'flex', alignItems: 'center', gap: 2, padding: '4px 8px', borderRadius: 999, background: has ? color : 'rgba(255,255,255,0.08)', color: '#fff', fontSize: 11, fontWeight: 800, opacity: has ? 1 : 0.35, flexDirection: dir === 'prev' ? 'row' : 'row-reverse' }}
+        style={{ flex: '0 0 auto', width: 84, minHeight: 36, display: 'flex', alignItems: 'center', gap: 4, padding: '4px 7px', borderRadius: 12, background: has ? color : 'rgba(255,255,255,0.08)', color: '#fff', fontSize: 10.5, fontWeight: 800, opacity: has ? 1 : 0.35, flexDirection: dir === 'prev' ? 'row' : 'row-reverse', textAlign: dir === 'prev' ? 'left' : 'right' }}
       >
-        <span style={{ fontSize: 13, lineHeight: 1 }}>{dir === 'prev' ? '⏮' : '⏭'}</span>
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+        <span style={{ fontSize: 13, lineHeight: 1, flex: '0 0 auto' }}>{dir === 'prev' ? '⏮' : '⏭'}</span>
+        <span style={{ flex: 1, minWidth: 0, lineHeight: 1.3, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', wordBreak: 'break-word' }}>{label}</span>
       </button>
     );
   };
@@ -6687,7 +6701,8 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
       <div ref={scrollRef} onScroll={handleScroll} style={{ flex: 1, minHeight: 0, display: 'flex', alignItems: 'center', overflowX: 'auto', scrollSnapType: 'x mandatory', scrollbarWidth: 'none', padding: `0.4rem ${Math.round((width - cardW) / 2)}px`, WebkitOverflowScrolling: 'touch' }}>
         {exercises.map((exercise, i) => {
           const isCenter = i === center;
-          const src = isCenter ? exerciseAutoMediaUrl(exercise) : exerciseMediaUrl(exercise) || exerciseAutoMediaUrl(exercise);
+          const staticSrc = exerciseMediaUrl(exercise) || exerciseAutoMediaUrl(exercise);
+          const src = isCenter && gifCenter === center ? exerciseAutoMediaUrl(exercise) || staticSrc : staticSrc;
           const done = Number(exercise.completedSets || 0) > 0;
           return (
             <div
@@ -6697,7 +6712,7 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
               style={{ flex: `0 0 ${cardW}px`, width: cardW, scrollSnapAlign: 'center', padding: '0 4px', boxSizing: 'border-box', transition: 'transform 0.08s linear', cursor: 'pointer' }}
             >
               <div style={{ position: 'relative', width: '150%', marginLeft: '-25%', aspectRatio: '1 / 1', borderRadius: 14, background: '#fff', overflow: 'hidden', outline: isCenter ? `3px solid ${groupColor(exercise)}` : `2px solid ${groupColor(exercise)}66` }}>
-                {Math.abs(i - center) <= 3 && src ? (
+                {Math.abs(i - center) <= 2 && src ? (
                   <img src={src} alt={exercise.name} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
                 ) : (
                   <div style={{ display: 'grid', placeItems: 'center', height: '100%', fontSize: '2rem' }}>{exercise.customIcon || '🏋️'}</div>
