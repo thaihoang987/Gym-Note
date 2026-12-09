@@ -6581,6 +6581,17 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
   const [center, setCenter] = useState(index);
   const [width, setWidth] = useState(0);
   const cardW = Math.round(width * 0.25);
+  const GROUP_COLORS = ['#0ea5e9', '#10b981', '#a855f7', '#eab308', '#ec4899', '#f05a28'];
+  const groupKey = (exercise) => String(exercise.groupId ?? exercise.groupName ?? '');
+  const groupOrder = useMemo(() => {
+    const order = [];
+    exercises.forEach((exercise) => { const key = groupKey(exercise); if (key && !order.includes(key)) order.push(key); });
+    return order;
+  }, [exercises]);
+  const groupColor = (exercise) => {
+    const i = groupOrder.indexOf(groupKey(exercise));
+    return i < 0 ? '#64748b' : GROUP_COLORS[i % GROUP_COLORS.length];
+  };
 
   const applyScale = () => {
     const el = scrollRef.current;
@@ -6640,6 +6651,11 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
       <p style={{ textAlign: 'center', color: '#fff', fontWeight: 900, fontSize: '0.9rem', padding: '0.55rem 0.75rem 0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
         {exercises[center]?.name || ''} <span style={{ color: '#94a3b8', fontWeight: 700 }}>· {center + 1}/{exercises.length}</span>
       </p>
+      {exercises[center]?.groupName && (
+        <p style={{ textAlign: 'center', fontSize: '0.72rem', fontWeight: 800, color: groupColor(exercises[center]), whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', padding: '0 0.75rem' }}>
+          ● {exercises[center].groupName}
+        </p>
+      )}
       <div ref={scrollRef} onScroll={handleScroll} style={{ flex: 1, minHeight: 0, display: 'flex', alignItems: 'center', overflowX: 'auto', scrollSnapType: 'x mandatory', scrollbarWidth: 'none', padding: `0.4rem ${Math.round((width - cardW) / 2)}px`, WebkitOverflowScrolling: 'touch' }}>
         {exercises.map((exercise, i) => {
           const isCenter = i === center;
@@ -6652,11 +6668,14 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
               onClick={() => (isCenter ? onSelect(i) : scrollToIndex(i, true))}
               style={{ flex: `0 0 ${cardW}px`, width: cardW, scrollSnapAlign: 'center', padding: '0 4px', boxSizing: 'border-box', transition: 'transform 0.08s linear', cursor: 'pointer' }}
             >
-              <div style={{ position: 'relative', width: '150%', marginLeft: '-25%', aspectRatio: '1 / 1', borderRadius: 14, background: '#fff', overflow: 'hidden', outline: isCenter ? '3px solid #f05a28' : 'none' }}>
+              <div style={{ position: 'relative', width: '150%', marginLeft: '-25%', aspectRatio: '1 / 1', borderRadius: 14, background: '#fff', overflow: 'hidden', outline: isCenter ? `3px solid ${groupColor(exercise)}` : `2px solid ${groupColor(exercise)}66` }}>
                 {Math.abs(i - center) <= 3 && src ? (
                   <img src={src} alt={exercise.name} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
                 ) : (
                   <div style={{ display: 'grid', placeItems: 'center', height: '100%', fontSize: '2rem' }}>{exercise.customIcon || '🏋️'}</div>
+                )}
+                {exercise.groupName && (
+                  <span style={{ position: 'absolute', left: 0, right: 0, bottom: 0, background: groupColor(exercise), color: '#fff', fontSize: 10, fontWeight: 800, lineHeight: '15px', textAlign: 'center', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', padding: '0 4px' }}>{exercise.groupName}</span>
                 )}
                 {done && <span style={{ position: 'absolute', top: 4, right: 4, background: '#059669', color: '#fff', borderRadius: 999, width: 18, height: 18, display: 'grid', placeItems: 'center', fontSize: 11, fontWeight: 900 }}>✓</span>}
               </div>
