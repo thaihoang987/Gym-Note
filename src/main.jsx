@@ -417,12 +417,16 @@ function ServerStatusProvider({ children }) {
     const onWindowOffline = () => { check(); };
     const onVisible = () => { if (!document.hidden) check(); };
 
+    // Một request thật vừa rớt mạng: kiểm tra ngay và báo offline sau 1 lần lỗi thay vì chờ chu kỳ 30s
+    const onNetworkFailure = () => { failuresRef.current = Math.max(failuresRef.current, 1); check(); };
+    window.addEventListener('gym-network-failure', onNetworkFailure);
     window.addEventListener('online', onWindowOnline);
     window.addEventListener('offline', onWindowOffline);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
       if (timerRef.current) clearTimeout(timerRef.current);
+      window.removeEventListener('gym-network-failure', onNetworkFailure);
       window.removeEventListener('online', onWindowOnline);
       window.removeEventListener('offline', onWindowOffline);
       document.removeEventListener('visibilitychange', onVisible);
@@ -2362,6 +2366,9 @@ async function api(path, options = {}) {
     return dataWithOffline;
   } catch (err) {
     clearTimeout(timeoutId);
+    if (!err?.status && path !== '/api/health') {
+      try { window.dispatchEvent(new Event('gym-network-failure')); } catch {}
+    }
     if (offlineQueue && method === 'POST' && path === '/api/sessions') {
       if (!browserOffline && await checkServerAvailable(1000)) throw err;
       const bodyUserId = userIdFromRequestOptions(options) || 1;
@@ -7420,7 +7427,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     const logWeightKg = currentLogWeightKg(set);
     if (!isOnline) {
       // Offline: lưu queue, dùng temp ID
-      const tempId = `offline_${Date.now()}`;
+      const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
       setSets((old) => old.map((item) => item.setIndex === set.setIndex ? { ...item, id: tempId, weightKg: logWeightKg, weightUnit, done: true } : item));
       setData((current) => current ? { ...current, exercises: current.exercises.map((item) => item.id === exercise.id ? { ...item, completedSets: Number(item.completedSets || 0) + 1 } : item) } : current);
@@ -7433,7 +7440,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       await saveWeightPreference({ defaultReps: set.reps, defaultWeightKg: logWeightKg, weightMode, logTemplate, metricSchema, inputOptions });
     } catch (error) {
       if (await checkServerAvailable(1000)) throw error;
-      const tempId = `offline_${Date.now()}`;
+      const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
       result = { id: tempId };
     }
