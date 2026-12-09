@@ -6685,6 +6685,104 @@ function SummaryModal({ summary, settings, onClose }) {
   );
 }
 
+// ExerciseAlbumStrip — dải chọn bài kiểu album nhạc (coverflow): bài giữa to nhất, lướt trái phải, chạm bài giữa để chọn
+function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
+  const t = useLang();
+  const wrapRef = React.useRef(null);
+  const scrollRef = React.useRef(null);
+  const cardRefs = React.useRef([]);
+  const [center, setCenter] = useState(index);
+  const [width, setWidth] = useState(0);
+  const cardW = Math.round(width * 0.25);
+
+  const applyScale = () => {
+    const el = scrollRef.current;
+    if (!el || !el.clientWidth) return;
+    const step = el.clientWidth * 0.25;
+    const mid = el.scrollLeft + el.clientWidth / 2;
+    let best = 0, bestDist = Infinity;
+    cardRefs.current.forEach((card, i) => {
+      if (!card) return;
+      const d = (card.offsetLeft + card.offsetWidth / 2 - mid) / step;
+      const a = Math.abs(d);
+      if (a < bestDist) { bestDist = a; best = i; }
+      card.style.transform = `scale(${Math.max(0.5, 1 - 0.22 * a)})`;
+      card.style.opacity = String(Math.max(0.45, 1 - 0.22 * a));
+      card.style.zIndex = String(10 - Math.round(a * 3));
+    });
+    setCenter((prev) => (prev === best ? prev : best));
+  };
+
+  const scrollToIndex = (i, smooth) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ left: i * el.clientWidth * 0.25, behavior: smooth ? 'smooth' : 'auto' });
+  };
+
+  React.useLayoutEffect(() => {
+    if (scrollRef.current) setWidth(scrollRef.current.clientWidth);
+  }, []);
+  useEffect(() => {
+    if (!cardW) return;
+    scrollToIndex(index, false);
+    applyScale();
+  }, [cardW]);
+  useEffect(() => { if (cardW) scrollToIndex(index, true); }, [index]);
+
+  useEffect(() => {
+    const onDown = (event) => {
+      if (wrapRef.current?.contains(event.target)) return;
+      if (event.target.closest?.('[data-album-toggle]')) return;
+      onClose();
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [onClose]);
+
+  const raf = React.useRef(0);
+  const handleScroll = () => {
+    cancelAnimationFrame(raf.current);
+    raf.current = requestAnimationFrame(applyScale);
+  };
+
+  return createPortal(
+    <div
+      ref={wrapRef}
+      style={{ position: 'fixed', left: 0, right: 0, bottom: 'calc(4.6rem + env(safe-area-inset-bottom))', zIndex: 9500, height: '36vh', maxHeight: 330, background: 'rgba(15,23,42,0.94)', borderTopLeftRadius: 20, borderTopRightRadius: 20, boxShadow: '0 -8px 24px rgba(0,0,0,0.25)', display: 'flex', flexDirection: 'column', maxWidth: 448, margin: '0 auto' }}
+    >
+      <p style={{ textAlign: 'center', color: '#fff', fontWeight: 900, fontSize: '0.9rem', padding: '0.55rem 0.75rem 0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+        {exercises[center]?.name || ''} <span style={{ color: '#94a3b8', fontWeight: 700 }}>· {center + 1}/{exercises.length}</span>
+      </p>
+      <div ref={scrollRef} onScroll={handleScroll} style={{ flex: 1, minHeight: 0, display: 'flex', alignItems: 'center', overflowX: 'auto', scrollSnapType: 'x mandatory', scrollbarWidth: 'none', padding: `0.4rem ${Math.round((width - cardW) / 2)}px`, WebkitOverflowScrolling: 'touch' }}>
+        {exercises.map((exercise, i) => {
+          const isCenter = i === center;
+          const src = isCenter ? exerciseAutoMediaUrl(exercise) : exerciseMediaUrl(exercise) || exerciseAutoMediaUrl(exercise);
+          const done = Number(exercise.completedSets || 0) > 0;
+          return (
+            <div
+              key={`${exercise.id}-${i}`}
+              ref={(el) => { cardRefs.current[i] = el; }}
+              onClick={() => (isCenter ? onSelect(i) : scrollToIndex(i, true))}
+              style={{ flex: `0 0 ${cardW}px`, width: cardW, scrollSnapAlign: 'center', padding: '0 4px', boxSizing: 'border-box', transition: 'transform 0.08s linear', cursor: 'pointer' }}
+            >
+              <div style={{ position: 'relative', width: '150%', marginLeft: '-25%', aspectRatio: '1 / 1', borderRadius: 14, background: '#fff', overflow: 'hidden', outline: isCenter ? '3px solid #f05a28' : 'none' }}>
+                {Math.abs(i - center) <= 3 && src ? (
+                  <img src={src} alt={exercise.name} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                ) : (
+                  <div style={{ display: 'grid', placeItems: 'center', height: '100%', fontSize: '2rem' }}>{exercise.customIcon || '🏋️'}</div>
+                )}
+                {done && <span style={{ position: 'absolute', top: 4, right: 4, background: '#059669', color: '#fff', borderRadius: 999, width: 18, height: 18, display: 'grid', placeItems: 'center', fontSize: 11, fontWeight: 900 }}>✓</span>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <p style={{ textAlign: 'center', color: '#64748b', fontSize: '0.7rem', fontWeight: 700, paddingBottom: '0.4rem' }}>{t('album_hint')}</p>
+    </div>,
+    document.body
+  );
+}
+
 function WorkoutLogger({ userId, workout, settings, onClose }) {
   const t = useLang();
   const dialog = useAppDialog();
@@ -6723,6 +6821,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   const timerSwipeStartX = React.useRef(0);
   const advanceAfterRestRef = React.useRef(null);
   const [swipeDx, setSwipeDx] = useState(0);
+  const [albumOpen, setAlbumOpen] = useState(false);
   const [slideDir, setSlideDir] = useState(null); // 'out-left' | 'out-right' | 'in-left' | 'in-right' | null
   const swipeStartX = React.useRef(0);
   const swipeDisabledForTouch = React.useRef(false);
@@ -7860,9 +7959,24 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
               onClick={() => openExercise(index + 1)}
               style={{opacity: index >= (data?.exercises || []).length - 1 ? 0.3 : 1}}
             >›</button>
+            <button
+              data-album-toggle
+              className="ghost-btn ml-auto px-3 py-3"
+              title={t('album_title')}
+              onClick={() => setAlbumOpen((open) => !open)}
+              style={albumOpen ? { background: '#f05a28', color: '#fff' } : undefined}
+            ><Images size={18} /></button>
           </>
         )}
       </div>
+      {view === 'exercise' && albumOpen && (data?.exercises || []).length > 0 && (
+        <ExerciseAlbumStrip
+          exercises={data.exercises}
+          index={index}
+          onSelect={(i) => { if (i !== index) openExercise(i); }}
+          onClose={() => setAlbumOpen(false)}
+        />
+      )}
 
       {view === 'list' && (
         <div className="panel-green">
