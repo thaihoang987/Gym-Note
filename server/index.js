@@ -4,6 +4,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import { authVersion, db, getExerciseTranslation, hashPassword, importHasaneyldrmDataset, migrate, publicExercise, rootDir, uploadDir, verifyPassword } from './db.js';
 import { distanceBucket, normalizeLogTemplate, templateDefaultMetrics, templateHasReps, templateHasWeight, templatePrimaryChain } from '../shared/logTemplates.js';
 import { BODY_COMPOSITION_METRIC_DEFS } from '../shared/bodyCompositionMetrics.js';
@@ -52,6 +53,70 @@ app.use(express.json({ limit: '200mb' }));
 app.use('/media', express.static(path.join(rootDir, 'hasaneyldrm-exercises-dataset')));
 app.use('/uploads', express.static(uploadDir));
 
+// ── Xác thực bằng token ký HMAC ───────────────────────────────────────────────
+// Token = base64url({ u: userId, v: authVersion }) + '.' + HMAC. authVersion đổi khi đổi mật khẩu
+// nên token cũ tự vô hiệu. Danh tính chỉ lấy từ token, KHÔNG tin userId do client gửi.
+function loadAuthSecret() {
+  if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
+  const file = path.join(rootDir, 'data', 'auth-secret');
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch {}
+  const created = crypto.randomBytes(48).toString('hex');
+  try { fs.writeFileSync(file, created, { mode: 0o600 }); } catch {}
+  return created;
+}
+const AUTH_SECRET = loadAuthSecret();
+const signAuth = (body) => crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
+
+function issueToken(user) {
+  const body = Buffer.from(JSON.stringify({ u: user.id, v: authVersion(user.password_hash) })).toString('base64url');
+  return `${body}.${signAuth(body)}`;
+}
+
+function verifyToken(token) {
+  if (typeof token !== 'string') return null;
+  const [body, sig] = token.split('.');
+  if (!body || !sig) return null;
+  const expected = signAuth(body);
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+  const user = one('SELECT id, password_hash FROM users WHERE id = ?', [Number(payload?.u)]);
+  if (!user || authVersion(user.password_hash) !== payload.v) return null;
+  return user.id;
+}
+
+const PUBLIC_API_PATHS = new Set(['/api/login', '/api/health']);
+app.use('/api', (req, res, next) => {
+  const fullPath = `/api${req.path}`.replace(/\/+$/, '');
+  if (PUBLIC_API_PATHS.has(fullPath) || req.method === 'OPTIONS') return next();
+  const header = String(req.headers.authorization || '');
+  const token = header.startsWith('Bearer ') ? header.slice(7) : (req.headers['x-auth-token'] || req.query.token);
+  const userId = verifyToken(String(token || ''));
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+  req.authUserId = userId;
+  next();
+});
+
+// Giới hạn đăng nhập sai: 8 lần / 10 phút cho mỗi (IP, tên đăng nhập)
+const loginFailures = new Map();
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_FAILS = 8;
+function loginKey(req) { return `${req.ip}|${String(req.body?.username || '').trim().toLowerCase()}`; }
+function loginBlocked(key) {
+  const entry = loginFailures.get(key);
+  if (!entry) return false;
+  if (Date.now() - entry.first > LOGIN_WINDOW_MS) { loginFailures.delete(key); return false; }
+  return entry.count >= LOGIN_MAX_FAILS;
+}
+function loginFailed(key) {
+  const entry = loginFailures.get(key);
+  if (!entry || Date.now() - entry.first > LOGIN_WINDOW_MS) loginFailures.set(key, { count: 1, first: Date.now() });
+  else entry.count += 1;
+}
+
 // ── SSE live sync ─────────────────────────────────────────────────────────────
 const sseClients = new Map(); // userId -> Set<res>
 
@@ -78,7 +143,8 @@ app.use((req, res, next) => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function getUserId(req) {
-  return Number(req.query.userId || req.body?.userId || req.headers['x-user-id'] || 1);
+  // Chỉ dùng danh tính đã xác thực từ token (middleware phía trên)
+  return Number(req.authUserId || 0);
 }
 
 function one(sql, params = []) {
@@ -590,7 +656,7 @@ function excelRowsForUser(userId) {
     SELECT
       e.name AS exercise_name,
       COALESCE(e.target, e.body_part, e.muscle_group, 'Khác') AS muscle_group,
-      date(wl.completed_at) AS log_date,
+      date(wl.completed_at, 'localtime') AS log_date,
       wl.set_index,
       wl.weight_kg AS kg,
       wl.weight_kg * 2.2046226218 AS lb,
@@ -783,6 +849,22 @@ function getWeekStartIso(resetDay = 0) {
   return localIsoDate(start);
 }
 
+// completed_at lưu UTC. Mốc tuần là ngày giờ địa phương (hoặc ISO UTC của lần reset tay),
+// đổi sang chuỗi UTC 'YYYY-MM-DD HH:MM:SS' để so sánh đúng.
+function sqlBoundary(value) {
+  if (!value) return value;
+  const text = String(value);
+  let date;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const [y, m, d] = text.split('-').map(Number);
+    date = new Date(y, m - 1, d);
+  } else {
+    date = new Date(text);
+  }
+  if (Number.isNaN(date.getTime())) return text;
+  return date.toISOString().slice(0, 19).replace('T', ' ');
+}
+
 function addDaysIso(value, days) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return null;
@@ -814,7 +896,7 @@ function getRollingWeeklyStatus(userId) {
       WHERE user_id = ? AND routine_id = ? AND status = 'COMPLETED'
         AND completed_at >= ?
         AND completed_at < ?
-    `, [userId, rule.routine_id, weekStartIso, weekEndIso]);
+    `, [userId, rule.routine_id, sqlBoundary(weekStartIso), sqlBoundary(weekEndIso)]);
     const directCount = Number(directRow?.n || 0);
     // 2) Coverage qua group sessions: với mỗi group thuộc routine,
     //    đếm số session COMPLETED có group_id đó trong tuần.
@@ -828,7 +910,7 @@ function getRollingWeeklyStatus(userId) {
           WHERE user_id = ? AND group_id = ? AND status = 'COMPLETED'
             AND completed_at >= ?
             AND completed_at < ?
-        `, [userId, g.id, weekStartIso, weekEndIso]);
+        `, [userId, g.id, sqlBoundary(weekStartIso), sqlBoundary(weekEndIso)]);
         return Number(r?.n || 0);
       });
       groupCoverage = Math.min(...counts);
@@ -845,7 +927,7 @@ function getRollingWeeklyStatus(userId) {
       LEFT JOIN workout_logs wl ON wl.session_id = ws.id AND wl.user_id = ws.user_id
       WHERE ws.user_id = ? AND ws.routine_id = ? AND ws.status = 'COMPLETED'
         AND ws.completed_at >= ? AND ws.completed_at < ?
-    `, [userId, rule.routine_id, weekStartIso, weekEndIso]);
+    `, [userId, rule.routine_id, sqlBoundary(weekStartIso), sqlBoundary(weekEndIso)]);
 
     // 4) Stats tuần trước để tính tăng/giảm
     const prevWeekStart = addDaysIso(weekStartIso, -7);
@@ -857,7 +939,7 @@ function getRollingWeeklyStatus(userId) {
       LEFT JOIN workout_logs wl ON wl.session_id = ws.id AND wl.user_id = ws.user_id
       WHERE ws.user_id = ? AND ws.routine_id = ? AND ws.status = 'COMPLETED'
         AND ws.completed_at >= ? AND ws.completed_at < ?
-    `, [userId, rule.routine_id, prevWeekStart, weekStartIso]);
+    `, [userId, rule.routine_id, sqlBoundary(prevWeekStart), sqlBoundary(weekStartIso)]);
 
     const thisVolume = Number(thisWeekStats?.volume_kg || 0);
     const prevVolume = Number(prevWeekStats?.volume_kg || 0);
@@ -880,7 +962,7 @@ function getRollingWeeklyStatus(userId) {
         AND ws.completed_at >= ? AND ws.completed_at < ?
       GROUP BY e.id
       ORDER BY volume_kg DESC
-    `, [userId, rule.routine_id, weekStartIso, weekEndIso]).map((row) => ({
+    `, [userId, rule.routine_id, sqlBoundary(weekStartIso), sqlBoundary(weekEndIso)]).map((row) => ({
       id: row.exercise_id,
       name: row.exercise_name,
       imageUrl: row.image_path ? `/media/${row.image_path}` : null,
@@ -954,7 +1036,7 @@ function getWeeklyStats(userId) {
       AND ws.completed_at < ?
     GROUP BY ws.id
     ORDER BY ws.completed_at DESC
-  `, [userId, week.weekStartIso, week.weekEndIso]).map((row) => ({
+  `, [userId, sqlBoundary(week.weekStartIso), sqlBoundary(week.weekEndIso)]).map((row) => ({
     ...row,
     imageUrl: assetUrl(row.image_path),
     duration_minutes: formatMinutes(row.duration_seconds)
@@ -1198,11 +1280,15 @@ app.get('/api/bootstrap', (req, res) => {
 
 app.post('/api/login', (req, res) => {
   requireBody(['username', 'password'], req.body);
-  const user = one('SELECT * FROM users WHERE username = ?', [req.body.username.trim()]);
-  if (!user || !verifyPassword(req.body.password, user.password_hash)) {
+  const key = loginKey(req);
+  if (loginBlocked(key)) return res.status(429).json({ error: 'Đăng nhập sai quá nhiều lần, thử lại sau ít phút' });
+  const user = one('SELECT * FROM users WHERE username = ?', [String(req.body.username).trim()]);
+  if (!user || !verifyPassword(String(req.body.password), user.password_hash)) {
+    loginFailed(key);
     return res.status(401).json({ error: 'Sai tài khoản hoặc mật khẩu' });
   }
-  res.json({ user: publicUser(user) });
+  loginFailures.delete(key);
+  res.json({ user: publicUser(user), token: issueToken(user) });
 });
 
 app.post('/api/users', (req, res) => {
@@ -1245,8 +1331,16 @@ app.patch('/api/users/:id', (req, res) => {
     const nextAvatar = current?.avatar?.startsWith('data:') || current?.avatar?.startsWith('/uploads/') ? current.avatar : initials;
     db.prepare('UPDATE users SET name = ?, avatar = ? WHERE id = ?').run(req.body.name.trim(), nextAvatar, targetId);
   }
+  let newToken = null;
   if (req.body.password) {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(req.body.password), targetId);
+    if (requesterId === targetId) {
+      const self = one('SELECT password_hash FROM users WHERE id = ?', [targetId]);
+      if (!verifyPassword(String(req.body.currentPassword || ''), self?.password_hash)) {
+        return res.status(403).json({ error: 'Mật khẩu hiện tại không đúng' });
+      }
+    }
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(String(req.body.password)), targetId);
+    if (requesterId === targetId) newToken = issueToken(one('SELECT * FROM users WHERE id = ?', [targetId]));
   }
   if (req.body.avatar !== undefined) {
     if (typeof req.body.avatar !== 'string' || req.body.avatar.length > 2_000_000) {
@@ -1254,7 +1348,7 @@ app.patch('/api/users/:id', (req, res) => {
     }
     db.prepare('UPDATE users SET avatar = ? WHERE id = ?').run(req.body.avatar || null, targetId);
   }
-  res.json(publicUser(one('SELECT * FROM users WHERE id = ?', [targetId])));
+  res.json({ ...publicUser(one('SELECT * FROM users WHERE id = ?', [targetId])), ...(newToken ? { token: newToken } : {}) });
 });
 
 app.patch('/api/settings', (req, res) => {
@@ -1856,12 +1950,12 @@ app.get('/api/dashboard', (req, res) => {
   cleanupStaleActiveSessions(userId);
   const calendar = all(`
     SELECT
-      date(completed_at) AS day,
+      date(completed_at, 'localtime') AS day,
       COUNT(*) AS total,
       CAST(SUM((julianday(completed_at) - julianday(started_at)) * 86400) AS INTEGER) AS duration_seconds
     FROM workout_sessions
-    WHERE user_id = ? AND status = 'COMPLETED' AND completed_at >= date('now', '-27 days')
-    GROUP BY date(completed_at)
+    WHERE user_id = ? AND status = 'COMPLETED' AND date(completed_at, 'localtime') >= date('now', 'localtime', '-27 days')
+    GROUP BY date(completed_at, 'localtime')
     ORDER BY day ASC
   `, [userId]);
 
@@ -1879,13 +1973,13 @@ app.get('/api/dashboard', (req, res) => {
         FROM workout_logs wl2
         WHERE wl2.user_id = l.user_id
           AND wl2.exercise_id = l.exercise_id
-          AND date(wl2.completed_at) < date('now')
+          AND date(wl2.completed_at, 'localtime') < date('now', 'localtime')
         ORDER BY wl2.completed_at DESC
         LIMIT 1
       ) AS previous_best
     FROM workout_logs l
     JOIN exercises e ON e.id = l.exercise_id
-    WHERE l.user_id = ? AND date(l.completed_at) = date('now')
+    WHERE l.user_id = ? AND date(l.completed_at, 'localtime') = date('now', 'localtime')
     GROUP BY l.exercise_id
   `, [userId]);
 
@@ -1948,7 +2042,7 @@ app.get('/api/sessions/active', (req, res) => {
   const sessions = all(`
     SELECT *
     FROM workout_sessions
-    WHERE user_id = ? AND status = 'ACTIVE' AND date(started_at) = date('now')
+    WHERE user_id = ? AND status = 'ACTIVE' AND date(started_at, 'localtime') = date('now', 'localtime')
     ORDER BY started_at DESC
   `, [userId]);
   if (!sessions.length) return res.json(null);
@@ -2113,6 +2207,14 @@ app.post('/api/sessions/:id/logs', (req, res) => {
   const userId = getUserId(req);
   requireBody(['exerciseId'], req.body);
   const sessionId = Number(req.params.id);
+  if (!one('SELECT id FROM workout_sessions WHERE id = ? AND user_id = ?', [sessionId, userId])) {
+    return res.status(404).json({ error: 'Session not found' });
+  }
+  for (const [field, max] of [['weightKg', 5000], ['reps', 100000]]) {
+    if (req.body[field] === undefined || req.body[field] === null || req.body[field] === '') continue;
+    const n = Number(req.body[field]);
+    if (!Number.isFinite(n) || n < 0 || n > max) return res.status(400).json({ error: `Invalid ${field}` });
+  }
   const exercisePref = one('SELECT log_template FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, req.body.exerciseId]);
   const logTemplate = normalizeLogTemplate(exercisePref?.log_template || 'strength');
   if (templateHasWeight(logTemplate)) requireBody(['weightKg'], req.body);
@@ -2189,6 +2291,11 @@ app.patch('/api/logs/:id', (req, res) => {
     const error = new Error('No fields to update');
     error.status = 400;
     throw error;
+  }
+  for (const [field, max] of [['weightKg', 5000], ['reps', 100000]]) {
+    if (req.body[field] === undefined) continue;
+    const n = Number(req.body[field]);
+    if (!Number.isFinite(n) || n < 0 || n > max) return res.status(400).json({ error: `Invalid ${field}` });
   }
   const exercisePref = one('SELECT log_template FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, log.exercise_id]);
   const logTemplate = normalizeLogTemplate(exercisePref?.log_template || 'strength');
@@ -2424,7 +2531,7 @@ app.get('/api/analytics', (req, res) => {
     SELECT
       e.name,
       l.exercise_id,
-      date(l.completed_at) AS day,
+      date(l.completed_at, 'localtime') AS day,
       MAX(l.weight_kg) AS max_weight,
       GROUP_CONCAT(DISTINCT COALESCE(l.weight_unit, 'kg')) AS weight_units,
       SUM(l.weight_kg * l.reps) AS volume,
@@ -2433,7 +2540,7 @@ app.get('/api/analytics', (req, res) => {
     FROM workout_logs l
     JOIN exercises e ON e.id = l.exercise_id
     WHERE l.user_id = ?
-    GROUP BY l.exercise_id, date(l.completed_at)
+    GROUP BY l.exercise_id, date(l.completed_at, 'localtime')
     ORDER BY day ASC, e.name ASC
   `, [userId]);
   const sessionRows = all(`
@@ -2441,7 +2548,7 @@ app.get('/api/analytics', (req, res) => {
       ws.id,
       COALESCE(r.name, cg.name, 'Buổi tập tự do') AS name,
       ws.completed_at,
-        date(ws.completed_at) AS day,
+        date(ws.completed_at, 'localtime') AS day,
         CAST((julianday(ws.completed_at) - julianday(ws.started_at)) * 86400 AS INTEGER) AS duration_seconds,
         COUNT(wl.id) AS sets,
         COALESCE(SUM(wl.reps), 0) AS reps,

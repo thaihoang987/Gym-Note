@@ -112,6 +112,7 @@
     detail_prev: 'Previous session', detail_no_prev: 'No previous data for this exercise.',
     detail_vs_prev: (delta_vol, delta_wt) => `vs last: volume ${delta_vol}, max ${delta_wt} kg`,
     // library
+    settings_current_password: 'Current password', settings_current_password_required: 'Enter your current password to change it.', settings_export_failed: 'Download failed, please try again.',
     album_title: 'Pick exercise', album_hint: 'Swipe to browse, tap the middle one to open. Tap the screen to hide.',
     lib_search: 'Search exercises...', lib_all: 'All', lib_custom_tag: 'Custom', lib_gif_hint: 'Tap image to play GIF.',
     lib_gif_hint: 'Tap image to play GIF.',
@@ -469,6 +470,7 @@
     detail_improved: (n, total) => `${n}/${total} bài tốt hơn lần trước`,
     detail_prev: 'Lần trước', detail_no_prev: 'Chưa có lần tập trước cho bài này.',
     detail_vs_prev: (delta_vol, delta_wt) => `So với lần trước: volume ${delta_vol}, max ${delta_wt} kg`,
+    settings_current_password: 'Mật khẩu hiện tại', settings_current_password_required: 'Nhập mật khẩu hiện tại để đổi mật khẩu.', settings_export_failed: 'Tải xuống thất bại, thử lại.',
     album_title: 'Chọn bài tập', album_hint: 'Lướt để xem, chạm bài ở giữa để chọn. Chạm màn hình tập để ẩn.',
     lib_search: 'Tìm bài tập...', lib_all: 'Tất cả', lib_custom_tag: 'Tự tạo', lib_gif_hint: 'Bấm vào hình để xem GIF.',
     lib_add_custom: '+ Bài tập riêng', lib_add_to_group: 'Thêm vào group',

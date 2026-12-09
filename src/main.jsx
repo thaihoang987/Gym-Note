@@ -287,7 +287,7 @@ function useLiveSync(userId, onRefresh) {
     let es;
     let retryTimeout;
     const connect = () => {
-      es = new EventSource(`/api/events?userId=${userId}`);
+      es = new EventSource(`/api/events?userId=${userId}&token=${encodeURIComponent(getAuthToken())}`);
       es.onmessage = (e) => {
         try {
           const data = JSON.parse(e.data);
@@ -2239,6 +2239,39 @@ function routeGetResponseToStore(path, data) {
   } catch {}
 }
 
+// ── Token xác thực (server cấp khi đăng nhập) ──
+const AUTH_TOKEN_KEY = 'familyGymToken';
+function getAuthToken() {
+  try { return localStorage.getItem(AUTH_TOKEN_KEY) || sessionStorage.getItem(AUTH_TOKEN_KEY) || ''; } catch { return ''; }
+}
+function setAuthToken(token, remember = true) {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    if (token) (remember ? localStorage : sessionStorage).setItem(AUTH_TOKEN_KEY, token);
+  } catch {}
+}
+function clearAuthToken() { setAuthToken('', true); }
+function authHeaders() {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+async function downloadAuthed(path, fallbackName = 'download') {
+  const response = await fetch(path, { headers: authHeaders() });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = match ? match[1] : fallbackName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 async function api(path, options = {}) {
   const isGet = !options.method || options.method === 'GET';
   const method = (options.method || 'GET').toUpperCase();
@@ -2251,7 +2284,7 @@ async function api(path, options = {}) {
       throw new Error('Offline');
     }
     const response = await fetch(path, {
-      headers: { 'Content-Type': 'application/json', ...(fetchOptions.headers || {}) },
+      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(fetchOptions.headers || {}) },
       signal: controller.signal,
       ...fetchOptions
     });
@@ -2261,6 +2294,10 @@ async function api(path, options = {}) {
       try { errorBody = await response.json(); } catch {}
       const apiError = new Error(errorBody.error || `HTTP ${response.status}`);
       apiError.status = response.status;
+      if (response.status === 401 && path !== '/api/login') {
+        clearAuthToken();
+        try { window.dispatchEvent(new Event('gym-auth-expired')); } catch {}
+      }
       throw apiError;
     }
     const data = await response.json();
@@ -2862,6 +2899,16 @@ function App() {
   const [refresh, setRefresh] = useState(0);
   const [workout, setWorkout] = useState(null);
 
+  useEffect(() => {
+    const onExpired = () => {
+      localStorage.removeItem('familyGymUser');
+      sessionStorage.removeItem('familyGymUser');
+      setUser(null);
+    };
+    window.addEventListener('gym-auth-expired', onExpired);
+    return () => window.removeEventListener('gym-auth-expired', onExpired);
+  }, []);
+
   // Bootstrap chỉ fetch khi: user thay đổi, refresh, hoặc vừa có mạng lại
   useEffect(() => {
     if (!user) return;
@@ -3014,7 +3061,7 @@ function App() {
           </ErrorBoundary>
         ) : (
           <ErrorBoundary key={tab} t={t}>
-            <Header user={user} boot={boot} onLogout={() => { localStorage.removeItem('familyGymUser'); sessionStorage.removeItem('familyGymUser'); setUser(null); }} />
+            <Header user={user} boot={boot} onLogout={() => { localStorage.removeItem('familyGymUser'); sessionStorage.removeItem('familyGymUser'); clearAuthToken(); setUser(null); }} />
             {syncMsg && <div className="mx-4 mt-2 rounded-lg bg-emerald-100 px-3 py-2 text-sm font-semibold text-emerald-800 cursor-pointer" onClick={() => setSyncMsg('')}>{syncMsg} ✕</div>}
             {tab === 'home' && <Dashboard userId={user.id} onStart={startWorkout} refresh={refresh} settings={boot.settings} onChanged={() => setRefresh((v) => v + 1)} />}
             {tab === 'start' && <StartWorkoutPage userId={user.id} onStart={startWorkout} refresh={refresh} settings={boot.settings} />}
@@ -3068,9 +3115,11 @@ function Login({ onLogin }) {
       setError(t('login_offline_no_cache'));
       return false;
     }
-    localStorage.setItem('familyGymUser', JSON.stringify(offlineUser));
+    const { token: offlineToken, ...offlineUserData } = offlineUser;
+    localStorage.setItem('familyGymUser', JSON.stringify(offlineUserData));
     sessionStorage.removeItem('familyGymUser');
-    onLogin(offlineUser);
+    setAuthToken(offlineToken || '', true);
+    onLogin(offlineUserData);
     return true;
   };
   const submit = async (event) => {
@@ -3082,7 +3131,8 @@ function Login({ onLogin }) {
       localStorage.removeItem('familyGymUser');
       sessionStorage.removeItem('familyGymUser');
       storage.setItem('familyGymUser', JSON.stringify(result.user));
-      await saveOfflineAuth(username, password, result.user).catch(() => {});
+      setAuthToken(result.token, remember);
+      await saveOfflineAuth(username, password, { ...result.user, token: result.token }).catch(() => {});
       warmOfflineData(result.user.id).catch(() => {});
       onLogin(result.user);
     } catch (err) {
@@ -9501,6 +9551,7 @@ function SettingsPage({ userId, boot, onChanged }) {
   const [name, setName] = useState(boot.activeUser.name);
   const [password, setPassword] = useState('');
   const [passwordAgain, setPasswordAgain] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [timezone, setTimezone] = useState(boot.settings.timezone || fallbackDisplay.timezone);
   const [locale, setLocale] = useState(boot.settings.locale || fallbackDisplay.locale);
   const [heightCm, setHeightCm] = useState(boot.settings.height_cm || '');
@@ -9633,15 +9684,23 @@ function SettingsPage({ userId, boot, onChanged }) {
           setSettingsError(t('settings_password_mismatch'));
           return;
         }
+        if (!currentPassword) {
+          setSettingsError(t('settings_current_password_required'));
+          return;
+        }
       }
       const body = { userId };
       if (name.trim()) body.name = name.trim();
-      if (password.trim()) body.password = password.trim();
+      if (password.trim()) { body.password = password.trim(); body.currentPassword = currentPassword; }
       if (avatarPreview !== boot.activeUser.avatar) body.avatar = avatarPreview;
       const hasUserChanges = body.name !== boot.activeUser.name || Boolean(body.password) || body.avatar !== undefined;
       const updated = hasUserChanges
         ? await api(`/api/users/${userId}`, { method: 'PATCH', body: JSON.stringify(body) })
         : boot.activeUser;
+      if (updated?.token) {
+        setAuthToken(updated.token, Boolean(localStorage.getItem('familyGymUser')));
+        delete updated.token;
+      }
       await api('/api/settings', {
         method: 'PATCH',
         body: JSON.stringify({
@@ -9719,7 +9778,8 @@ function SettingsPage({ userId, boot, onChanged }) {
         <label className="label">{t('settings_name')}</label>
         <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
         <label className="label mt-3">{t('settings_password')}</label>
-        <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('password_placeholder')} />
+        <input className="input" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder={t('settings_current_password')} />
+        <input className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('password_placeholder')} />
         <label className="label mt-3">{t('settings_password_again')}</label>
         <input className="input" type="password" value={passwordAgain} onChange={(e) => setPasswordAgain(e.target.value)} placeholder={t('settings_password_again')} />
         <label className="label mt-3">{t('settings_gender')}</label>
@@ -9880,13 +9940,13 @@ function SettingsPage({ userId, boot, onChanged }) {
       </SettingsGroup>
 
       <SettingsGroup title={t('settings_admin')}>
-        <a className="primary text-center block" href={`/api/export/excel?userId=${userId}`} download>{t('settings_export_excel')}</a>
+        <button type="button" className="primary text-center block w-full" onClick={() => downloadAuthed(`/api/export/excel?userId=${userId}`, 'gym-note.xlsx').catch(() => dialog.alert?.(t('settings_export_failed')))}>{t('settings_export_excel')}</button>
         <div className="flex flex-wrap gap-2">
           {(() => {
             const scope = boot.activeUser.role === 'ADMIN' ? 'admin' : 'user';
             const exportUrl = `/api/backup?userId=${userId}${scope === 'admin' ? '&scope=admin' : ''}`;
             return (
-              <a className="ghost-btn flex-1 text-center" href={exportUrl} download>{t('settings_export_data')}</a>
+              <button type="button" className="ghost-btn flex-1 text-center" onClick={() => downloadAuthed(exportUrl, 'gym-note-backup.json').catch(() => dialog.alert?.(t('settings_export_failed')))}>{t('settings_export_data')}</button>
             );
           })()}
           <label className={`flex-1 cursor-pointer text-center ${boot.activeUser.role === 'ADMIN' ? 'danger-btn' : 'ghost-btn'}`}>
@@ -10123,8 +10183,16 @@ function AdminUsers({ users, adminId }) {
   const save = async (targetId) => {
     const draft = drafts[targetId];
     const body = { userId: adminId, name: draft.name };
-    if (draft.password.trim()) body.password = draft.password.trim();
-    await api(`/api/users/${targetId}`, { method: 'PATCH', body: JSON.stringify(body) });
+    if (draft.password.trim()) {
+      body.password = draft.password.trim();
+      if (targetId === adminId) {
+        const current = await dialog.prompt(t('settings_current_password'));
+        if (!current) return;
+        body.currentPassword = current;
+      }
+    }
+    const updatedUser = await api(`/api/users/${targetId}`, { method: 'PATCH', body: JSON.stringify(body) });
+    if (updatedUser?.token) setAuthToken(updatedUser.token, Boolean(localStorage.getItem('familyGymUser')));
     location.reload();
   };
   const remove = async (targetId) => {
