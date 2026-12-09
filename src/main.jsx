@@ -6637,6 +6637,28 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
     return () => document.removeEventListener('pointerdown', onDown);
   }, [onClose]);
 
+  const groupStarts = useMemo(() => exercises.map((exercise, i) => i).filter((i) => i === 0 || groupKey(exercises[i]) !== groupKey(exercises[i - 1])), [exercises]);
+  const curStart = [...groupStarts].reverse().find((i) => i <= center) ?? 0;
+  const nextStart = groupStarts.find((i) => i > center);
+  const prevStart = [...groupStarts].reverse().find((i) => i < curStart);
+  const jumpBtn = (target, dir) => {
+    const has = target !== undefined;
+    const label = has ? (exercises[target].groupName || '') : '';
+    const color = has ? groupColor(exercises[target]) : '#475569';
+    return (
+      <button
+        type="button"
+        disabled={!has}
+        onClick={() => has && scrollToIndex(target, true)}
+        aria-label={dir === 'prev' ? 'Previous group' : 'Next group'}
+        style={{ flex: '0 0 auto', maxWidth: 92, display: 'flex', alignItems: 'center', gap: 2, padding: '4px 8px', borderRadius: 999, background: has ? color : 'rgba(255,255,255,0.08)', color: '#fff', fontSize: 11, fontWeight: 800, opacity: has ? 1 : 0.35, flexDirection: dir === 'prev' ? 'row' : 'row-reverse' }}
+      >
+        <span style={{ fontSize: 13, lineHeight: 1 }}>{dir === 'prev' ? '⏮' : '⏭'}</span>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+      </button>
+    );
+  };
+
   const raf = React.useRef(0);
   const handleScroll = () => {
     cancelAnimationFrame(raf.current);
@@ -6648,14 +6670,20 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
       ref={wrapRef}
       style={{ position: 'fixed', left: 0, right: 0, bottom: 'calc(4.6rem + env(safe-area-inset-bottom))', zIndex: 9500, height: '36vh', maxHeight: 330, background: 'rgba(15,23,42,0.94)', borderTopLeftRadius: 20, borderTopRightRadius: 20, boxShadow: '0 -8px 24px rgba(0,0,0,0.25)', display: 'flex', flexDirection: 'column', maxWidth: 448, margin: '0 auto' }}
     >
-      <p style={{ textAlign: 'center', color: '#fff', fontWeight: 900, fontSize: '0.9rem', padding: '0.55rem 0.75rem 0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-        {exercises[center]?.name || ''} <span style={{ color: '#94a3b8', fontWeight: 700 }}>· {center + 1}/{exercises.length}</span>
-      </p>
-      {exercises[center]?.groupName && (
-        <p style={{ textAlign: 'center', fontSize: '0.72rem', fontWeight: 800, color: groupColor(exercises[center]), whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', padding: '0 0.75rem' }}>
-          ● {exercises[center].groupName}
-        </p>
-      )}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '0.5rem 0.6rem 0' }}>
+        {jumpBtn(prevStart, 'prev')}
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <p style={{ textAlign: 'center', color: '#fff', fontWeight: 900, fontSize: '0.85rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {exercises[center]?.name || ''} <span style={{ color: '#94a3b8', fontWeight: 700 }}>· {center + 1}/{exercises.length}</span>
+          </p>
+          {exercises[center]?.groupName && (
+            <p style={{ textAlign: 'center', fontSize: '0.72rem', fontWeight: 800, color: groupColor(exercises[center]), whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              ● {exercises[center].groupName}
+            </p>
+          )}
+        </div>
+        {jumpBtn(nextStart, 'next')}
+      </div>
       <div ref={scrollRef} onScroll={handleScroll} style={{ flex: 1, minHeight: 0, display: 'flex', alignItems: 'center', overflowX: 'auto', scrollSnapType: 'x mandatory', scrollbarWidth: 'none', padding: `0.4rem ${Math.round((width - cardW) / 2)}px`, WebkitOverflowScrolling: 'touch' }}>
         {exercises.map((exercise, i) => {
           const isCenter = i === center;
