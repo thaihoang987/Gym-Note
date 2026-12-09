@@ -1881,6 +1881,12 @@ app.post('/api/schedule-rules', (req, res) => {
   if (!['FIXED'].includes(mode)) return res.status(400).json({ error: 'Invalid mode' });
   if (mode === 'FIXED') requireBody(['dayOfWeek'], req.body);
   if (mode === 'ROLLING') requireBody(['orderIndex'], req.body);
+  if (!one('SELECT id FROM routines WHERE id = ? AND user_id = ?', [Number(req.body.routineId), userId])) {
+    return res.status(404).json({ error: 'Routine not found' });
+  }
+  if (mode === 'FIXED' && !(Number.isInteger(Number(req.body.dayOfWeek)) && Number(req.body.dayOfWeek) >= 0 && Number(req.body.dayOfWeek) <= 6)) {
+    return res.status(400).json({ error: 'Invalid dayOfWeek' });
+  }
 
   if (mode === 'ROLLING') {
     db.prepare('DELETE FROM routine_schedule_rules WHERE user_id = ? AND mode = ? AND order_index = ?').run(userId, mode, req.body.orderIndex);
