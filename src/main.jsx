@@ -2315,6 +2315,24 @@ function handleExerciseMediaError(event, exercise, { hideOnFail = false } = {}) 
   else if (hideOnFail) img.style.display = 'none';
 }
 
+// Đồng hồ nghỉ: nhớ thu nhỏ/phóng to và vị trí dọc cạnh phải giữa các lần mở app
+const TIMER_PREFS_KEY = 'gymRestTimerPrefs';
+function readTimerPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TIMER_PREFS_KEY) || '{}');
+    const top = Number(raw.top);
+    return { minimized: Boolean(raw.minimized), top: Number.isFinite(top) && raw.top !== null ? Math.min(1, Math.max(0, top)) : null };
+  } catch { return { minimized: false, top: null }; }
+}
+function saveTimerPrefs(prefs) {
+  try { localStorage.setItem(TIMER_PREFS_KEY, JSON.stringify(prefs)); } catch {}
+}
+function formatRestTime(seconds) {
+  const abs = Math.abs(seconds);
+  const text = abs >= 60 ? `${Math.floor(abs / 60)}:${String(abs % 60).padStart(2, '0')}` : `${abs}s`;
+  return seconds < 0 ? `-${text}` : text;
+}
+
 async function api(path, options = {}) {
   const isGet = !options.method || options.method === 'GET';
   const method = (options.method || 'GET').toUpperCase();
@@ -6896,11 +6914,19 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   }));
   const [, setDefaultReps] = useState(settings?.default_reps || 12);
   const [, setDefaultWeightKg] = useState(null);
-  const [timer, setTimer] = useState(0);
+  const [timer, setTimer] = useState(0); // giây còn lại, âm khi đã quá giờ nghỉ
+  const [timerOn, setTimerOn] = useState(false);
   const timerEndAt = React.useRef(0); // timestamp khi timer hết
-  const [timerMinimized, setTimerMinimized] = useState(false);
-  const [timerSwipeDx, setTimerSwipeDx] = useState(0);
-  const timerSwipeStartX = React.useRef(0);
+  const [timerPrefs, setTimerPrefs] = useState(readTimerPrefs);
+  const timerMinimized = timerPrefs.minimized;
+  const updateTimerPrefs = React.useCallback((patch) => {
+    setTimerPrefs((current) => {
+      const next = { ...current, ...patch };
+      saveTimerPrefs(next);
+      return next;
+    });
+  }, []);
+  const timerGesture = React.useRef(null);
   const advanceAfterRestRef = React.useRef(null);
   const [swipeDx, setSwipeDx] = useState(0);
   const [albumOpen, setAlbumOpen] = useState(false);
@@ -7131,9 +7157,9 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
 
   const startTimer = React.useCallback((seconds) => {
     timerEndAt.current = Date.now() + seconds * 1000;
+    previousTimer.current = seconds;
     setTimer(seconds);
-    setTimerMinimized(false);
-    setTimerSwipeDx(0);
+    setTimerOn(true);
     closeRestNotification();
     if (settings?.notify_rest_done !== 0 && 'Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission();
@@ -7141,17 +7167,15 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   }, [closeRestNotification, settings?.notify_rest_done]);
 
   useEffect(() => {
-    if (!timerEndAt.current) return;
+    if (!timerOn) return undefined;
+    // Chạy tiếp qua 0 để đếm ngược vào số âm cho tới khi người dùng chạm để ẩn
     const id = setInterval(() => {
-      const remaining = Math.round((timerEndAt.current - Date.now()) / 1000);
-      const clamped = Math.max(0, remaining);
-      setTimer(clamped);
-      if (clamped === 0) timerEndAt.current = 0;
+      setTimer(Math.round((timerEndAt.current - Date.now()) / 1000));
     }, 500);
     return () => clearInterval(id);
-  }, [timerEndAt.current > 0 ? timerEndAt.current : 0]);
+  }, [timerOn]);
   useEffect(() => {
-    if (previousTimer.current > 0 && timer === 0) {
+    if (previousTimer.current > 0 && timer <= 0 && timerOn) {
       if (settings?.vibrate_rest_done && navigator.vibrate) navigator.vibrate([180, 80, 180]);
       // Chỉ thông báo khi app đang ở nền/màn hình khoá và người dùng chưa tắt trong settings
       if (document.hidden && settings?.notify_rest_done !== 0 && 'Notification' in window && Notification.permission === 'granted') {
@@ -8396,37 +8420,62 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
         </div>
         );
       })()}
-      {timer > 0 && (
+      {timerOn && (
         <div
-          className={`timer-pop ${settings?.countdown_3s && timer <= 3 ? 'urgent' : ''} ${timerMinimized ? 'minimized' : ''}`}
-          style={timerSwipeDx ? { transform: `translateX(${Math.max(0, timerSwipeDx)}px)`, transition: 'none' } : undefined}
-          onTouchStart={(e) => { timerSwipeStartX.current = e.touches[0].clientX; setTimerSwipeDx(0); }}
-          onTouchMove={(e) => {
-            const dx = e.touches[0].clientX - timerSwipeStartX.current;
-            if (!timerMinimized && dx > 0) setTimerSwipeDx(dx);
+          className={`timer-pop ${timer < 0 ? 'overtime' : (settings?.countdown_3s && timer <= 3 ? 'urgent' : '')} ${timerMinimized ? 'minimized' : ''}`}
+          style={timerPrefs.top !== null ? { top: `clamp(0.5rem, ${(timerPrefs.top * 100).toFixed(2)}vh, calc(100vh - 11rem))`, bottom: 'auto' } : undefined}
+          onPointerDown={(e) => {
+            if (e.target.closest('button')) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            timerGesture.current = { x: e.clientX, y: e.clientY, top: rect.top, dragging: false, id: e.pointerId };
           }}
-          onTouchEnd={() => {
-            const dx = timerSwipeDx;
-            setTimerSwipeDx(0);
-            if (!timerMinimized && dx > 60) setTimerMinimized(true);
+          onPointerMove={(e) => {
+            const g = timerGesture.current;
+            if (!g) return;
+            const dx = e.clientX - g.x;
+            const dy = e.clientY - g.y;
+            if (!g.dragging && Math.abs(dy) > 6 && Math.abs(dy) > Math.abs(dx)) {
+              g.dragging = true;
+              try { e.currentTarget.setPointerCapture(g.id); } catch {}
+            }
+            if (g.dragging) {
+              const ratio = Math.min(1, Math.max(0, (g.top + dy) / window.innerHeight));
+              setTimerPrefs((current) => ({ ...current, top: ratio }));
+            }
           }}
-          onClick={() => { if (timerMinimized) setTimerMinimized(false); }}
+          onPointerUp={(e) => {
+            const g = timerGesture.current;
+            timerGesture.current = null;
+            if (!g) return;
+            const dx = e.clientX - g.x;
+            if (g.dragging) {
+              setTimerPrefs((current) => { saveTimerPrefs(current); return current; });
+              return;
+            }
+            if (!timerMinimized && dx > 60) { updateTimerPrefs({ minimized: true }); return; }
+            if (Math.abs(dx) > 10) return;
+            // Chạm: quá giờ thì ẩn hẳn (lần nghỉ sau đếm lại từ đầu), còn đang đếm thì thu/phóng
+            if (timer < 0) {
+              timerEndAt.current = 0;
+              previousTimer.current = 0;
+              setTimerOn(false);
+            } else if (timerMinimized) {
+              updateTimerPrefs({ minimized: false });
+            }
+          }}
+          onPointerCancel={() => { timerGesture.current = null; }}
         >
           {timerMinimized ? (
-            <div className="timer-pop-mini-time">
-              {timer >= 60 ? `${Math.floor(timer / 60)}:${String(timer % 60).padStart(2, '0')}` : `${timer}s`}
-            </div>
+            <div className="timer-pop-mini-time">{formatRestTime(timer)}</div>
           ) : (
             <>
               <div className="timer-pop-label">
-                {settings?.countdown_3s && timer <= 3 ? t('workout_timer_prepare') : t('workout_timer_rest')}
+                {timer < 0 ? t('workout_timer_done') : (settings?.countdown_3s && timer <= 3 ? t('workout_timer_prepare') : t('workout_timer_rest'))}
               </div>
-              <div className="timer-pop-time">
-                {timer >= 60 ? `${Math.floor(timer / 60)}:${String(timer % 60).padStart(2, '0')}` : `${timer}s`}
-              </div>
+              <div className="timer-pop-time">{formatRestTime(timer)}</div>
               <div className="timer-pop-actions">
                 <button className="timer-pop-btn" onClick={() => startTimer(timer + 30)}>+30s</button>
-                <button className="timer-pop-dismiss" onClick={() => { timerEndAt.current = 0; setTimer(0); }}>{t('workout_timer_off')}</button>
+                <button className="timer-pop-dismiss" onClick={() => { timerEndAt.current = 0; previousTimer.current = 0; setTimerOn(false); }}>{t('workout_timer_off')}</button>
               </div>
             </>
           )}

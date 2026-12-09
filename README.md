@@ -306,3 +306,6 @@ Gym Note uses third-party open-source modules such as React, Vite, Express, dnd 
 - Build output is generated into `dist`.
 - `node_modules` and runtime database files are ignored for Docker/Git usage.
 - The Dockerfile builds the frontend and serves the production app through the Express server on port `3001`.
+- API authentication: every `/api` call except `/api/login` and `/api/health` needs a signed token. The signing secret comes from `AUTH_SECRET` or is generated once into `data/auth-secret`, so keep the data folder. After upgrading from an older version everyone logs in once. Changing a password invalidates that user's old tokens.
+- Offline mode: sets, workout sessions, group edits and settings changes are queued on the device and synced when the server is reachable again (retried every few seconds). Creating or editing workout groups (routines) and opening old session details need the server and show a message when offline.
+- Rest timer: it counts down past zero into negative time, a tap hides it once it is negative and the next rest starts from the beginning. Swipe it right to shrink it, drag it up or down along the right edge. Size and position are remembered on the device.

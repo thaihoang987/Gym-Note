@@ -895,9 +895,11 @@ button:disabled {
   bottom: calc(5.5rem + env(safe-area-inset-bottom));
   width: 66%;
   max-width: 18rem;
-  transition: transform 0.25s ease, width 0.25s ease, padding 0.25s ease, border-radius 0.25s ease;
+  transition: transform 0.25s ease, width 0.25s ease, padding 0.25s ease, border-radius 0.25s ease, background-color 0.25s ease;
 }
 .timer-pop.urgent { @apply bg-orange-600; }
+.timer-pop.overtime { @apply bg-red-600; }
+.timer-pop { touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
 
 .timer-pop.minimized {
   width: auto;
