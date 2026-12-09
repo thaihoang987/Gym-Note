@@ -319,6 +319,8 @@
     offline_no_connection: 'No connection',
     offline_first_load: 'You need internet the first time to load data.',
     offline_retry: 'Retry',
+    offline_detail_unavailable: 'This session detail is not available offline. Connect to the server to view it.',
+    offline_action_unavailable: 'No connection. This action needs the server, please try again when you are online.',
     // header server status
     server_connecting: 'Connected to server',
     server_disconnected: 'Disconnected — using offline data',
@@ -657,6 +659,8 @@
     offline_no_connection: 'Không có kết nối',
     offline_first_load: 'Mở app lần đầu cần có mạng để tải dữ liệu.',
     offline_retry: 'Thử lại',
+    offline_detail_unavailable: 'Chi tiết buổi tập này chưa có khi offline. Kết nối server để xem.',
+    offline_action_unavailable: 'Không có kết nối. Thao tác này cần server, hãy thử lại khi có mạng.',
     server_connecting: 'Đang kết nối server',
     server_disconnected: 'Mất kết nối — đang dùng dữ liệu offline',
     status_online: 'Online',

@@ -2701,6 +2701,11 @@ async function api(path, options = {}) {
       if (!cached) throw err;
       return applyOfflineQueueToCachedApi(path, JSON.parse(cached));
     }
+    // Thao tác ghi chưa hỗ trợ offline (tạo/sửa/xóa routine, đổi mật khẩu...) mà bị rớt mạng:
+    // báo rõ cho người dùng thay vì lỗi im lặng
+    if (offlineQueue && !isGet && !err?.status && path !== '/api/login') {
+      try { window.dispatchEvent(new Event('gym-offline-unsupported')); } catch {}
+    }
     throw err;
   }
 }
@@ -2725,6 +2730,17 @@ function DialogProvider({ children }) {
       return null;
     });
   };
+  useEffect(() => {
+    let last = 0;
+    const onUnsupported = () => {
+      if (Date.now() - last < 3000) return;
+      last = Date.now();
+      const tD = createT(localStorage.getItem('familyGymUser') ? (JSON.parse(localStorage.getItem('familyGymUser') || '{}')).locale : undefined);
+      openDialog({ kind: 'alert', title: tD('dialog_alert_title'), message: tD('offline_action_unavailable'), okText: tD('dialog_ok') });
+    };
+    window.addEventListener('gym-offline-unsupported', onUnsupported);
+    return () => window.removeEventListener('gym-offline-unsupported', onUnsupported);
+  }, []);
   const apiValue = useMemo(() => ({
     alert: (message, options = {}) => {
       const tD = createT(localStorage.getItem('familyGymUser') ? (JSON.parse(localStorage.getItem('familyGymUser') || '{}')).locale : undefined);
@@ -4892,6 +4908,9 @@ function HistoryList({ userId, history, onDeleted, settings }) {
     try {
       const data = await api(`/api/sessions/${row.id}/detail?userId=${userId}`);
       setViewSummary({ detail: data, sessionName });
+    } catch {
+      // Chi tiết buổi tập chưa có trong cache khi offline: báo rõ thay vì im lặng
+      dialog.alert?.(t('offline_detail_unavailable'));
     } finally {
       setLoadingSummaryId(null);
     }
@@ -4942,7 +4961,12 @@ function HistoryList({ userId, history, onDeleted, settings }) {
     }
     setOpenSessionId(sessionId);
     setDetail(null);
-    setDetail(await api(`/api/sessions/${sessionId}/detail?userId=${userId}`));
+    try {
+      setDetail(await api(`/api/sessions/${sessionId}/detail?userId=${userId}`));
+    } catch {
+      setOpenSessionId(null);
+      dialog.alert?.(t('offline_detail_unavailable'));
+    }
   };
   return (
     <div>
