@@ -3396,6 +3396,9 @@ function App() {
       });
   }, [user, refresh, isServerOnline]);
 
+  const scrollRef = React.useRef(null);
+  useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = 0; }, [tab]);
+
   if (!user) return <Login onLogin={setUser} />;
   if (!boot && !isServerOnline) {
     // Offline và chưa có cached data
@@ -3493,9 +3496,10 @@ function App() {
 
   return (
     <LangContext.Provider value={t}>
-    <div className="min-h-screen bg-app text-slate-950">
+    <div className="app-shell bg-app text-slate-950">
       {syncState.authBlocked === 'SESSION_REPLACED' && <SessionReplacedScreen user={user} onLogout={logoutNow} />}
-      <main className="mx-auto min-h-screen w-full max-w-md bg-[#f4f6f1] px-4 pb-40 pt-5 text-slate-950 md:max-w-6xl md:px-8">
+      <div className="app-scroll" ref={scrollRef}>
+      <main className="mx-auto min-h-full w-full max-w-md bg-[#f4f6f1] px-4 pb-8 pt-5 text-slate-950 md:max-w-6xl md:px-8">
         {workout ? (
           <ErrorBoundary t={t} onExit={closeWorkout}>
             <WorkoutLogger userId={user.id} workout={workout} settings={boot.settings} onClose={closeWorkout} />
@@ -3513,6 +3517,7 @@ function App() {
           </ErrorBoundary>
         )}
       </main>
+      </div>
       <nav className="app-taskbar">
         <div className="grid grid-cols-6 gap-1">
           {nav.map(([id, Icon, label]) => (
