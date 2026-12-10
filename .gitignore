@@ -2,7 +2,7 @@ node_modules/
 dist/
 .env
 hasaneyldrm-exercises-dataset/
-data/
+/data/
 /test image/
 .scratch-*/
 .claude/
