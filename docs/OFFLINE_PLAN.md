@@ -1,6 +1,6 @@
 # Kế hoạch: database và offline cho Gym Note
 
-Trạng thái: **kế hoạch, chưa triển khai**. Quyết định đã chốt: **1 tài khoản chỉ dùng trên 1 thiết bị tại một thời điểm**, các thiết bị khác bị logout. Vì vậy không cần merge giữa nhiều thiết bị.
+Trạng thái: **kế hoạch, chưa triển khai**. Quyết định đã chốt: **1 tài khoản chỉ dùng trên 1 thiết bị tại một thời điểm**, các thiết bị khác bị logout. Vì vậy không cần merge giữa nhiều thiết bị. Khi một thiết bị bị thay thế, nó **giữ outbox và đăng nhập lại để đẩy tiếp** (đã xác nhận, xem mục 6).
 
 ## 1. Hiện trạng và vấn đề
 
