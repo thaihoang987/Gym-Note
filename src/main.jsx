@@ -850,6 +850,7 @@ async function flushOfflineQueueOnce(userId) {
       api(`/api/groups?userId=${userId}`).catch(() => {}),
       api(`/api/routines?userId=${userId}`).catch(() => {})
     ]);
+    scheduleWarmOfflineData(userId, 300);
   }
   return queue.length - failed.length;
 }
@@ -2003,7 +2004,7 @@ function bustCacheIfNeeded() {
     localStorage.setItem(CACHE_BUST_KEY, CURRENT_CACHE_VERSION);
   } catch {}
 }
-const API_CACHE_GET_PATTERNS = ['/api/bootstrap', '/api/groups', '/api/routines', '/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/exercises', '/api/body-weight', '/api/analytics'];
+const API_CACHE_GET_PATTERNS = ['/api/bootstrap', '/api/groups', '/api/routines', '/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/exercises', '/api/body-weight', '/api/body-composition', '/api/analytics'];
 const WORKOUT_CACHE_PATTERNS = ['/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/analytics'];
 
 function shouldCacheApi(path) {
@@ -2014,26 +2015,17 @@ function clearBodyWeightCaches() {
   // Giữ cache cũ: danh sách cân nặng offline được dựng từ cache + hàng đợi, không xóa
 }
 
+// Sau mỗi thay đổi: chỉ xoá cache theo từng buổi tập (set/chi tiết, lấy lại khi cần). Dashboard, lịch sử, phân tích,
+// buổi đang chạy được GIỮ và làm mới ngầm: xoá chúng làm mất dữ liệu xem offline nếu mạng rớt ngay sau đó.
 function clearWorkoutApiCaches(userId) {
   for (const key of dataStore.keys()) {
     if (!key.startsWith(API_CACHE_PREFIX)) continue;
     const path = key.slice(API_CACHE_PREFIX.length);
-    if (!WORKOUT_CACHE_PATTERNS.some((pattern) => path.includes(pattern))) continue;
+    if (!/\/api\/sessions\/\d+/.test(path)) continue;
     if (path.includes('userId=') && !path.includes(`userId=${userId}`)) continue;
     dataStore.removeItem(key);
   }
-  if ('caches' in window) {
-    caches.open('api-cache').then((cache) => {
-      cache.keys().then((requests) => {
-        requests.forEach((request) => {
-          const url = new URL(request.url);
-          if (!WORKOUT_CACHE_PATTERNS.some((pattern) => url.pathname.includes(pattern.replace('/api', '')) || url.pathname.includes(pattern))) return;
-          if (url.searchParams.has('userId') && Number(url.searchParams.get('userId')) !== Number(userId)) return;
-          cache.delete(request).catch(() => {});
-        });
-      }).catch(() => {});
-    }).catch(() => {});
-  }
+  scheduleWarmOfflineData(userId);
 }
 
 function readBootCache(userId) {
@@ -2365,11 +2357,42 @@ async function warmOfflineData(userId) {
     `/api/history?userId=${userId}&limit=20&offset=0`,
     `/api/analytics?userId=${userId}`,
     `/api/body-weight?userId=${userId}`,
-    `/api/body-weight/recent?userId=${userId}`
+    `/api/body-weight/recent?userId=${userId}`,
+    `/api/body-composition?userId=${userId}`,
+    `/api/body-composition/ranges?userId=${userId}`
   ];
-  await Promise.allSettled(endpoints.map((endpoint) => api(endpoint)));
+  const results = await Promise.allSettled(endpoints.map((endpoint) => api(endpoint)));
+  const valueOf = (endpoint) => {
+    const index = endpoints.indexOf(endpoint);
+    return results[index]?.status === 'fulfilled' ? results[index].value : null;
+  };
+  // Chi tiết 8 buổi tập gần nhất + set của các buổi đang chạy: để xem/tập tiếp được khi mất mạng
+  const history = valueOf(`/api/history?userId=${userId}&limit=20&offset=0`);
+  const historyRows = Array.isArray(history) ? history : (history?.rows || history?.history || history?.items || []);
+  const active = valueOf(`/api/sessions/active?userId=${userId}`);
+  const activeSessions = active?.sessions || (active?.session ? [active] : []);
+  await Promise.allSettled([
+    ...historyRows.filter((row) => typeof row?.id === 'number').slice(0, 8)
+      .filter((row) => !dataStore.getItem(HISTORY_DETAIL_KEY(userId, row.id)))
+      .map((row) => fetchHistoryDetail(userId, row.id)),
+    ...activeSessions.flatMap((item) => (item.exercises || []).map((exercise) => (
+      item.session?.id ? api(`/api/sessions/${item.session.id}/exercises/${exercise.id}/sets?userId=${userId}`) : Promise.resolve()
+    )))
+  ]);
   // Tự động cache media cho mọi bài đã có trong groups/routines/active sessions
   try { await downloadGroupsForOffline(userId).catch(() => {}); } catch {}
+}
+
+// Làm mới dữ liệu offline sau khi có thay đổi/đồng bộ, không chồng lệnh và không chạy khi đang offline
+const warmState = { timer: null, running: false, last: 0 };
+function scheduleWarmOfflineData(userId, delayMs = 1500) {
+  if (!userId) return;
+  clearTimeout(warmState.timer);
+  warmState.timer = setTimeout(async () => {
+    if (warmState.running || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+    warmState.running = true;
+    try { await warmOfflineData(userId); warmState.last = Date.now(); } catch {} finally { warmState.running = false; }
+  }, delayMs);
 }
 
 function userIdFromRequestOptions(options = {}) {
@@ -3238,6 +3261,8 @@ function App() {
     const justCameOnline = !wasOnlineRef.current && isServerOnline;
     wasOnlineRef.current = isServerOnline;
     if (!isServerOnline) return;
+    // Mở app / có mạng lại: tải sẵn dữ liệu để dùng được khi mất mạng
+    scheduleWarmOfflineData(user.id, justCameOnline ? 500 : 2500);
     const tSync = createT(user?.locale);
     flushOfflineQueue(user.id).then((synced) => {
       cleanupStalePendingStore(user.id);
@@ -3248,6 +3273,16 @@ function App() {
       }
     }).catch(() => {});
   }, [isServerOnline, user?.id]);
+
+  // Quay lại app sau một lúc: làm mới dữ liệu offline (tối đa 5 phút một lần)
+  useEffect(() => {
+    if (!user?.id) return undefined;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - warmState.last > 5 * 60 * 1000) scheduleWarmOfflineData(user.id, 1500);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [user?.id]);
 
   // Tự thử đồng bộ lại định kỳ khi còn mục chờ: trạng thái "online" có thể không bao giờ đổi
   // (server rớt ngắn, báo offline chậm) nên không thể chỉ dựa vào sự kiện offline→online
@@ -3823,8 +3858,8 @@ function BodyWeightInput({ userId, settings }) {
   const [scanOpen, setScanOpen] = useState(false);
   const [compLogs, setCompLogs] = useState([]);
   const [reportIndex, setReportIndex] = useState(null);
-  const loadHistory = () => api(`/api/body-weight/recent?userId=${userId}`).then(setHistory);
-  const loadCompLogs = () => api(`/api/body-composition?userId=${userId}`).then(setCompLogs);
+  const loadHistory = () => api(`/api/body-weight/recent?userId=${userId}`).then(setHistory).catch(() => {});
+  const loadCompLogs = () => api(`/api/body-composition?userId=${userId}`).then(setCompLogs).catch(() => {});
   useEffect(() => {
     loadHistory();
     loadCompLogs();
@@ -9324,7 +9359,7 @@ function BodyCompositionReportPage({ userId, settings, logs, index, onNavigate, 
   const [popupKey, setPopupKey] = useState(null);
 
   useEffect(() => {
-    api(`/api/body-composition/ranges?userId=${userId}`).then(setRanges);
+    api(`/api/body-composition/ranges?userId=${userId}`).then(setRanges).catch(() => {});
   }, [userId]);
 
   const row = logs[index];
@@ -9542,8 +9577,8 @@ function BodyCompositionSection({ userId, settings }) {
   const [detailOpen, setDetailOpen] = useState(false);
 
   useEffect(() => {
-    api(`/api/body-composition?userId=${userId}`).then(setLogs);
-    api(`/api/body-composition/ranges?userId=${userId}`).then(setRanges);
+    api(`/api/body-composition?userId=${userId}`).then(setLogs).catch(() => {});
+    api(`/api/body-composition/ranges?userId=${userId}`).then(setRanges).catch(() => {});
   }, [userId]);
 
   const metricDef = BODY_COMPOSITION_METRIC_DEFS.find((def) => def.key === metricKey) || BODY_COMPOSITION_METRIC_DEFS[0];
@@ -9702,8 +9737,8 @@ function Analytics({ userId, settings }) {
       setAnalytics(data || { exercises: [], exerciseRows: [], routines: [], sessionRows: [] });
       setSelectedExerciseId((current) => current || data?.exercises?.[0]?.id || '');
       setSelectedRoutineName((current) => current || data?.routines?.[0]?.name || '');
-    });
-    api(`/api/body-weight?userId=${userId}`).then(setWeights);
+    }).catch(() => {});
+    api(`/api/body-weight?userId=${userId}`).then(setWeights).catch(() => {});
   }, [userId]);
 
   // Khi đổi exercise, tự tìm range có data nếu range hiện tại trống
