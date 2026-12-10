@@ -680,115 +680,115 @@ function flushOfflineQueue(userId) {
   return task;
 }
 
+// ── Id do client sinh ─────────────────────────────────────────────────────────
+// Entity tạo offline giữ id tạm trong UI (offline_*, session: số rất lớn). Khi sync, mỗi id tạm được gửi lên
+// như clientId lúc tạo và được dùng ở các thao tác sau dưới dạng `c:<clientId>`; server tự resolve,
+// nên client không còn phải chờ id thật rồi đổi lại (remap) như trước.
+function clientIdFor(id) {
+  return String(id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80).padEnd(8, '_');
+}
+const isLocalEntityId = (id) => String(id).startsWith('offline_');
+const isLocalSessionId = (id) => Number(id) > 1e12; // id server là autoincrement nhỏ; id offline = Date.now()*1000+...
+const entityRef = (id) => (id !== undefined && id !== null && isLocalEntityId(id) ? `c:${clientIdFor(id)}` : id);
+const sessionClientId = (id) => `sess_${id}`;
+const sessionRef = (id) => (isLocalSessionId(id) ? `c:${sessionClientId(id)}` : id);
+
+// Các id tạm mà một thao tác phụ thuộc vào (dùng để hoãn thao tác khi thao tác tạo chúng chưa sync được)
+function entryDependencies(entry) {
+  const deps = [];
+  const add = (id) => { if (id !== undefined && id !== null && isLocalEntityId(id)) deps.push(String(id)); };
+  if (entry.type !== 'createGroup') add(entry.groupId);
+  if (!(entry.type === 'routineOp' && entry.op === 'create')) add(entry.routineId);
+  (entry.groupIds || []).forEach(add);
+  (entry.routineIds || []).forEach(add);
+  if (entry.type === 'deleteScheduleRule') add(entry.ruleId);
+  if (entry.type === 'bodyWeightOp' && entry.op !== 'add') add(entry.id);
+  if (entry.type !== 'createSession' && entry.sessionId !== undefined && isLocalSessionId(entry.sessionId)) deps.push(sessionClientId(entry.sessionId));
+  return deps;
+}
+// Id tạm mà thao tác tạo ra (để chặn các thao tác phụ thuộc khi nó thất bại)
+function entryCreates(entry) {
+  if (entry.type === 'createGroup') return String(entry.groupId);
+  if (entry.type === 'routineOp' && entry.op === 'create') return String(entry.routineId);
+  if (entry.type === 'assignScheduleRule') return String(entry.ruleId);
+  if (entry.type === 'bodyWeightOp' && entry.op === 'add') return String(entry.id);
+  if (entry.type === 'createSession') return sessionClientId(entry.sessionId);
+  return null;
+}
+
 async function flushOfflineQueueOnce(userId) {
   const queue = getOfflineQueue(userId);
   if (!queue.length) return 0;
   const failed = [];
   const failedOriginalKeys = [];
   let droppedCount = 0;
-  const localSessionIds = new Set(queue.filter((entry) => entry.type === 'createSession').map((entry) => Number(entry.sessionId)));
-  const sessionIdMap = new Map();
-  const groupIdMap = new Map();
-  const routineIdMap = new Map();
-  const mapRoutineId = (id) => routineIdMap.get(String(id)) || id;
-  const mapGroupId = (id) => groupIdMap.get(String(id)) || id;
-  const remapEntry = (entry) => {
-    const mappedSessionId = sessionIdMap.get(Number(entry.sessionId));
-    const mappedGroupId = groupIdMap.get(String(entry.groupId));
-    const mappedRoutineId = routineIdMap.get(String(entry.routineId));
-    return {
-      ...entry,
-      ...(mappedSessionId ? { sessionId: mappedSessionId } : {}),
-      ...(mappedGroupId ? { groupId: mappedGroupId } : {}),
-      ...(mappedRoutineId ? { routineId: mappedRoutineId } : {}),
-      ...(Array.isArray(entry.groupIds) ? { groupIds: entry.groupIds.map(mapGroupId) } : {}),
-      ...(Array.isArray(entry.routineIds) ? { routineIds: entry.routineIds.map(mapRoutineId) } : {})
-    };
-  };
+  const blocked = new Set(); // id tạm của thao tác tạo chưa sync được trong lượt này
   for (const entry of queue) {
     // Mỗi lệnh gọi API của một thao tác có opId riêng (opId, opId-2, ...) để server replay an toàn
     let opCalls = 0;
     const fapi = (path, options) => api(path, { ...options, opId: opCalls++ === 0 ? entry.opId : `${entry.opId}-${opCalls}` });
+    if (entryDependencies(entry).some((dep) => blocked.has(dep))) {
+      // Thao tác tạo mà nó dựa vào chưa sync được: giữ lại, không tính là một lần thử
+      const created = entryCreates(entry);
+      if (created) blocked.add(created);
+      failed.push(entry);
+      failedOriginalKeys.push(JSON.stringify(entry));
+      continue;
+    }
     try {
       if (entry.type === 'deleteGroup') {
-        const realGroupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
-        if (!String(realGroupId).startsWith('offline_')) {
-          await fapi(`/api/groups/${realGroupId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
-        }
+        await fapi(`/api/groups/${entityRef(entry.groupId)}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'createGroup') {
-        const created = await fapi('/api/groups', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, colorHex: entry.colorHex, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
-        groupIdMap.set(String(entry.groupId), created.id);
+        await fapi('/api/groups', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: clientIdFor(entry.groupId), name: entry.name, icon: entry.icon, colorHex: entry.colorHex, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
       } else if (entry.type === 'updateGroup') {
-        const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
-        if (!String(groupId).startsWith('offline_')) {
-          await fapi(`/api/groups/${groupId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
-        }
+        await fapi(`/api/groups/${entityRef(entry.groupId)}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
       } else if (entry.type === 'deleteCustomExercise') {
         await fapi(`/api/exercises/${entry.exerciseId}/custom`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'reorderGroups') {
-        const groupIds = (entry.groupIds || []).map((groupId) => groupIdMap.get(String(groupId)) || groupId).filter((groupId) => !String(groupId).startsWith('offline_'));
-        if (groupIds.length) {
-          await fapi('/api/groups-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
-        }
+        const groupIds = (entry.groupIds || []).map(entityRef);
+        if (groupIds.length) await fapi('/api/groups-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
       } else if (entry.type === 'reorderRoutines') {
-        const routineIds = (entry.routineIds || []).map(mapRoutineId).filter((id) => !String(id).startsWith('offline_'));
+        const routineIds = (entry.routineIds || []).map(entityRef);
         if (routineIds.length) await fapi('/api/routines-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, routineIds }) });
       } else if (entry.type === 'routineOp') {
-        const rid = mapRoutineId(entry.routineId);
-        const gid = entry.groupId !== undefined ? mapGroupId(entry.groupId) : undefined;
-        if (entry.op !== 'create' && String(rid).startsWith('offline_')) {
-          if (entry.op === 'delete') continue;
-          throw new Error('Offline routine has not synced yet');
-        }
-        if (gid !== undefined && String(gid).startsWith('offline_')) throw new Error('Offline group has not synced yet');
+        const rid = entityRef(entry.routineId);
+        const gid = entityRef(entry.groupId);
         if (entry.op === 'create') {
-          const groupIds = (entry.groupIds || []).map(mapGroupId);
-          if (groupIds.some((id) => String(id).startsWith('offline_'))) throw new Error('Offline group has not synced yet');
-          const created = await fapi('/api/routines', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, colorHex: entry.colorHex, groupIds }) });
-          routineIdMap.set(String(entry.routineId), created.id);
+          await fapi('/api/routines', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: clientIdFor(entry.routineId), name: entry.name, colorHex: entry.colorHex, groupIds: (entry.groupIds || []).map(entityRef) }) });
         } else if (entry.op === 'rename') {
           await fapi(`/api/routines/${rid}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name }) });
         } else if (entry.op === 'delete') {
           await fapi(`/api/routines/${rid}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
         } else if (entry.op === 'addGroup') {
-          await fapi(`/api/routines/${rid}/groups`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, groupId: Number(gid) }) });
+          await fapi(`/api/routines/${rid}/groups`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, groupId: gid }) });
         } else if (entry.op === 'removeGroup') {
           await fapi(`/api/routines/${rid}/groups/${gid}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
         } else if (entry.op === 'groupUpdate') {
           await fapi(`/api/routines/${rid}/groups/${gid}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
         } else if (entry.op === 'reorderGroups') {
-          const groupIds = (entry.groupIds || []).map(mapGroupId).filter((id) => !String(id).startsWith('offline_'));
+          const groupIds = (entry.groupIds || []).map(entityRef);
           if (groupIds.length) await fapi(`/api/routines/${rid}/groups-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
         }
       } else if (entry.type === 'bodyWeightOp') {
         if (entry.op === 'add') {
-          await fapi('/api/body-weight', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, weight: entry.weight, unit: entry.unit }) });
+          await fapi('/api/body-weight', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: clientIdFor(entry.id), weight: entry.weight, unit: entry.unit }) });
         } else if (entry.op === 'update') {
-          await fapi(`/api/body-weight/${entry.id}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ weight: entry.weight, unit: entry.unit }) });
+          await fapi(`/api/body-weight/${entityRef(entry.id)}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ weight: entry.weight, unit: entry.unit }) });
         } else if (entry.op === 'delete') {
-          await fapi(`/api/body-weight/${entry.id}`, { method: 'DELETE', offlineQueue: false });
+          await fapi(`/api/body-weight/${entityRef(entry.id)}`, { method: 'DELETE', offlineQueue: false });
         }
       } else if (entry.type === 'exerciseNote') {
         await fapi(`/api/exercises/${entry.exerciseId}/note`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, note: entry.note }) });
       } else if (entry.type === 'addGroupExercise') {
-        const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
-        if (String(entry.groupId).startsWith('offline_') && !groupIdMap.has(String(entry.groupId))) throw new Error('Offline group has not synced yet');
-        await fapi(`/api/groups/${groupId}/exercises`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, exerciseId: entry.exerciseId }) });
+        await fapi(`/api/groups/${entityRef(entry.groupId)}/exercises`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, exerciseId: entry.exerciseId }) });
       } else if (entry.type === 'removeGroupExercise') {
-        const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
-        if (String(entry.groupId).startsWith('offline_') && !groupIdMap.has(String(entry.groupId))) continue;
-        await fapi(`/api/groups/${groupId}/exercises/${entry.exerciseId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
+        await fapi(`/api/groups/${entityRef(entry.groupId)}/exercises/${entry.exerciseId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
       } else if (entry.type === 'reorderGroupExercises') {
-        const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
-        if (String(entry.groupId).startsWith('offline_') && !groupIdMap.has(String(entry.groupId))) throw new Error('Offline group has not synced yet');
-        await fapi(`/api/groups/${groupId}/exercises-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, exerciseIds: entry.exerciseIds }) });
+        await fapi(`/api/groups/${entityRef(entry.groupId)}/exercises-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, exerciseIds: entry.exerciseIds }) });
       } else if (entry.type === 'assignScheduleRule') {
-        if (String(mapRoutineId(entry.routineId)).startsWith('offline_')) throw new Error('Offline routine has not synced yet');
-        await fapi('/api/schedule-rules', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, routineId: mapRoutineId(entry.routineId), mode: entry.mode, dayOfWeek: entry.dayOfWeek, orderIndex: entry.orderIndex }) });
+        await fapi('/api/schedule-rules', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: clientIdFor(entry.ruleId), routineId: entityRef(entry.routineId), mode: entry.mode, dayOfWeek: entry.dayOfWeek, orderIndex: entry.orderIndex }) });
       } else if (entry.type === 'deleteScheduleRule') {
-        if (!String(entry.ruleId).startsWith('offline_')) {
-          await fapi(`/api/schedule-rules/${entry.ruleId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
-        }
+        await fapi(`/api/schedule-rules/${entityRef(entry.ruleId)}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
       } else if (entry.type === 'manualSetUpdate') {
         await fapi(`/api/exercises/${entry.exerciseId}/manual-set`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, setIndex: entry.setIndex, ...(entry.patch || {}) }) });
       } else if (entry.type === 'exercisePreferenceUpdate') {
@@ -798,43 +798,37 @@ async function flushOfflineQueueOnce(userId) {
       } else if (entry.type === 'resetWeekly') {
         await fapi(`/api/weekly/reset?userId=${userId}`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'createSession') {
-        const created = await fapi('/api/sessions', {
+        await fapi('/api/sessions', {
           method: 'POST',
           offlineQueue: false,
-          body: JSON.stringify({ userId, routineId: entry.routineId ? mapRoutineId(entry.routineId) : entry.routineId, groupId: entry.groupId ? mapGroupId(entry.groupId) : entry.groupId, scheduleMode: entry.scheduleMode || 'FREE' })
+          body: JSON.stringify({ userId, clientId: sessionClientId(entry.sessionId), routineId: entityRef(entry.routineId) || null, groupId: entityRef(entry.groupId) || null, scheduleMode: entry.scheduleMode || 'FREE' })
         });
-        sessionIdMap.set(Number(entry.sessionId), created.id);
       } else if (entry.type === 'log') {
-        const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
-        if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) throw new Error('Offline session has not synced yet');
-        await fapi(`/api/sessions/${sessionId}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
+        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
       } else if (entry.type === 'logUpdate') {
-        // logId is always a real, already-synced id here — edits made before a set finished
-        // syncing are folded into its 'log' entry instead (see addToOfflineQueue).
+        // logId là id thật ở đây: chỉnh sửa trước khi set sync xong được gập vào mục 'log' (xem addToOfflineQueue)
         await fapi(`/api/logs/${entry.logId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
       } else if (entry.type === 'logDelete') {
         await fapi(`/api/logs/${entry.logId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
       } else if (entry.type === 'complete') {
-        const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
-        if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) throw new Error('Offline session has not synced yet');
-        await fapi(`/api/sessions/${sessionId}/complete`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/complete`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'deleteSession') {
-        const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
-        if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) continue;
-        await fapi(`/api/sessions/${sessionId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       }
     } catch (error) {
       if (isStaleOfflineQueueError(error)) { droppedCount += 1; continue; }
-      // Chỉ tính lần thử khi server thật sự trả lỗi (có status); lỗi mạng / phụ thuộc chưa sync thì không
+      // Chỉ tính lần thử khi server thật sự trả lỗi (có status); lỗi mạng thì không
       const serverRejected = Number(error?.status || 0) >= 400 && ![401, 408, 429].includes(Number(error.status));
-      const remapped = remapEntry(entry);
+      const kept = { ...entry };
       if (serverRejected) {
         const attempts = (entry.attempts || 0) + 1;
-        remapped.attempts = attempts;
-        remapped.lastError = String(error?.message || '').slice(0, 200);
-        if (attempts >= MAX_SYNC_ATTEMPTS) remapped.syncStatus = 'failed';
+        kept.attempts = attempts;
+        kept.lastError = String(error?.message || '').slice(0, 200);
+        if (attempts >= MAX_SYNC_ATTEMPTS) kept.syncStatus = 'failed';
       }
-      failed.push(remapped);
+      const created = entryCreates(entry);
+      if (created) blocked.add(created);
+      failed.push(kept);
       failedOriginalKeys.push(JSON.stringify(entry));
     }
   }
@@ -844,7 +838,7 @@ async function flushOfflineQueueOnce(userId) {
   const currentQueue = getOfflineQueue(userId);
   const currentKeys = new Set(currentQueue.map((entry) => JSON.stringify(entry)));
   const stillPresentFailed = failed.filter((_, i) => currentKeys.has(failedOriginalKeys[i]));
-  const addedDuringFlush = currentQueue.filter((entry) => !snapshotKeys.has(JSON.stringify(entry))).map(remapEntry);
+  const addedDuringFlush = currentQueue.filter((entry) => !snapshotKeys.has(JSON.stringify(entry)));
   saveOfflineQueue(userId, [...stillPresentFailed, ...addedDuringFlush]);
   if (droppedCount > 0) {
     try { window.dispatchEvent(new CustomEvent('gym-sync-dropped', { detail: { count: droppedCount } })); } catch {}

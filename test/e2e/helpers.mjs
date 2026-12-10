@@ -35,3 +35,30 @@ export async function idbDump(page, store = 'kv') {
     };
   }), store);
 }
+
+export async function authToken(page) {
+  return page.evaluate(() => localStorage.getItem('familyGymToken') || sessionStorage.getItem('familyGymToken') || Object.entries({ ...localStorage, ...sessionStorage }).find(([k]) => /token/i.test(k))?.[1] || '');
+}
+
+// Gọi API server bằng token của trình duyệt (không đăng nhập lại để khỏi thay thế phiên)
+export async function serverGet(srv, token, url) {
+  const res = await fetch(srv.base + url, { headers: { Authorization: `Bearer ${token}` } });
+  return res.json();
+}
+
+export async function until(fn, { timeout = 45000, interval = 500, message = 'condition' } = {}) {
+  const end = Date.now() + timeout;
+  let last;
+  for (;;) {
+    try { last = await fn(); if (last) return last; } catch (e) { last = e; }
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${message}: ${last}`);
+    await new Promise((r) => setTimeout(r, interval));
+  }
+}
+
+export async function addGroupUi(page, name) {
+  const input = page.getByPlaceholder('e.g. Chest, Rows, Legs');
+  await input.fill(name);
+  await input.locator('xpath=following-sibling::button').click();
+  await page.waitForTimeout(250);
+}
