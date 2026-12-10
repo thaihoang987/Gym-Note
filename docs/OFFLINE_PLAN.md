@@ -1,6 +1,27 @@
 # Kế hoạch: database và offline cho Gym Note
 
-Trạng thái: **kế hoạch, chưa triển khai**. Quyết định đã chốt: **1 tài khoản chỉ dùng trên 1 thiết bị tại một thời điểm**, các thiết bị khác bị logout. Vì vậy không cần merge giữa nhiều thiết bị. Khi một thiết bị bị thay thế, nó **giữ outbox và đăng nhập lại để đẩy tiếp** (đã xác nhận, xem mục 6).
+Trạng thái: **đã triển khai GĐ0–GĐ5 (v0.8.0)**, xem mục 0 về những chỗ khác với bản kế hoạch ban đầu. Quyết định đã chốt: **1 tài khoản chỉ dùng trên 1 thiết bị tại một thời điểm**, các thiết bị khác bị logout. Vì vậy không cần merge giữa nhiều thiết bị. Khi một thiết bị bị thay thế, nó **giữ outbox và đăng nhập lại để đẩy tiếp** (đã xác nhận, xem mục 6).
+
+## 0. Trạng thái triển khai và khác biệt so với kế hoạch
+
+| GĐ | Kết quả | Kiểm thử |
+|---|---|---|
+| 0 Server | `users.session_id` + `SESSION_REPLACED`, bảng `applied_ops` (`X-Op-Id`), mã lỗi `code`, `c:<clientId>` trong path/body | `test/server/offline.test.mjs` (9) |
+| 1 Dexie + outbox | `src/data/dataStore.js`: dữ liệu app trong IndexedDB, outbox dual-write, `persist()`, flush `pagehide` | `test/client/dataStore.test.js` (8) + e2e |
+| 2 Id client | flush dùng `clientId` + `c:<id>`, bỏ remap, hoãn thao tác phụ thuộc khi thao tác tạo chưa sync | `test/e2e/gd2.test.mjs` |
+| 3 Đọc từ DB local | giữ cache khi ghi, làm mới ngầm; tải sẵn history/chi tiết 8 session/set của buổi đang chạy/body composition | `test/e2e/gd3.test.mjs` |
+| 4 UI | badge trạng thái, Trung tâm đồng bộ, màn hình phiên bị thay thế, badge `⟲` cho routine/cân nặng | `test/client/syncState.test.js` (10) + `test/e2e/gd4.test.mjs` |
+| 5 Kiểm thử | e2e cả buổi tập offline (reload giữa chừng, đồng bộ không trùng) | `test/e2e/gd5.test.mjs` |
+
+**Khác với kế hoạch, và lý do**
+- **Bảng `client_refs` thay cho cột `client_id` ở từng bảng**: một bảng ánh xạ `(user, clientId) -> (kind, row_id)`, không phải `ALTER TABLE` năm bảng, và xử lý được trường hợp session được dùng lại (`reused`) mà clientId mới vẫn trỏ đúng.
+- **Không có endpoint `/api/snapshot`**: client gọi song song các GET hiện có (`warmOfflineData`) và ghi vào IndexedDB. Ít code server hơn và không nhân đôi logic của các handler.
+- **Không viết lớp repository / `liveQuery`**: UI vẫn đọc qua `api()` (mạng trước, cache khi lỗi) cộng lớp phủ hàng đợi hiện có (`applyOffline*`). Dữ liệu cache và outbox đã chuyển sang IndexedDB nhưng chưa chuyển cách các màn hình đọc. Đây là phần lớn nhất còn lại nếu muốn bỏ hẳn `applyOffline*`.
+- **Id tạm vẫn dạng `offline_*` trong UI** (session là số lớn); chỉ bỏ phần remap khi sync, vì server tự resolve `c:<id>`.
+- **Outbox vẫn ghi đôi sang localStorage** (không tắt ở GĐ5): bản sao an toàn nếu iOS xoá IndexedDB; dữ liệu cache khác đã bỏ khỏi localStorage.
+- **DB local hỏng**: client chỉ gửi thao tác trong outbox (không đẩy cả trạng thái lên server) nên không thể đè dữ liệu server; chế độ degraded (không mở được IndexedDB) chạy bằng bộ nhớ + localStorage và hiện cảnh báo trong Trung tâm đồng bộ.
+
+**Chưa kiểm chứng**: hành vi IndexedDB trên iPhone thật (PWA đã cài, nhiều ngày), thiết bị thật mất mạng giữa lúc đang flush.
 
 ## 1. Hiện trạng và vấn đề
 
