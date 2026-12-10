@@ -2625,8 +2625,10 @@ async function api(path, options = {}) {
     const dataWithOffline = isGet ? applyOfflineQueueToCachedApi(path, data) : data;
     // Cache GET responses vào dataStore (legacy) + gymStore (new)
     if (isGet && shouldCacheApi(path)) {
-      try { dataStore.setItem(API_CACHE_PREFIX + path, JSON.stringify(dataWithOffline)); } catch {}
-      routeGetResponseToStore(path, dataWithOffline);
+      // Cache the raw server snapshot; the outbox projection is applied only when reading,
+      // so pending rows never get baked into the cache (and never applied twice).
+      try { dataStore.setItem(API_CACHE_PREFIX + path, JSON.stringify(data)); } catch {}
+      routeGetResponseToStore(path, data);
     }
     if (!isGet) {
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
