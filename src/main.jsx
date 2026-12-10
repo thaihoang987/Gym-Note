@@ -523,7 +523,6 @@ function addToOfflineQueue(userId, entry) {
     q = q.filter((item) => Number(item.sessionId) !== Number(entry.sessionId));
     if (localOnly) {
       saveOfflineQueue(userId, q);
-      clearWorkoutApiCaches(userId);
       return null;
     }
   }
@@ -643,6 +642,25 @@ function addToOfflineQueue(userId, entry) {
 // Chỉ cho một lần flush chạy tại một thời điểm (cả giữa các tab) để không gửi trùng set/buổi tập
 const flushInFlight = new Map();
 const MAX_SYNC_ATTEMPTS = 5;
+
+// Bỏ các mục lỗi + những mục phụ thuộc vào chúng (log/complete của session offline, mục của group/routine offline),
+// nếu không chúng sẽ kẹt mãi ở trạng thái "chờ sync"
+function discardFailedOfflineEntries(userId) {
+  const queue = getOfflineQueue(userId);
+  const failedEntries = queue.filter((e) => e.syncStatus === 'failed');
+  const deadSessions = new Set(failedEntries.filter((e) => e.type === 'createSession').map((e) => String(e.sessionId)));
+  const deadGroups = new Set(failedEntries.filter((e) => e.type === 'createGroup').map((e) => String(e.groupId)));
+  const deadRoutines = new Set(failedEntries.filter((e) => e.type === 'routineOp' && e.op === 'create').map((e) => String(e.routineId)));
+  const keep = queue.filter((e) => {
+    if (e.syncStatus === 'failed') return false;
+    if (e.type !== 'createSession' && e.sessionId !== undefined && deadSessions.has(String(e.sessionId))) return false;
+    if (e.groupId !== undefined && deadGroups.has(String(e.groupId))) return false;
+    if (Array.isArray(e.groupIds) && e.groupIds.some((id) => deadGroups.has(String(id)))) return false;
+    if (e.routineId !== undefined && deadRoutines.has(String(e.routineId))) return false;
+    return true;
+  });
+  saveOfflineQueue(userId, keep);
+}
 
 function flushOfflineQueue(userId) {
   const key = String(userId);
@@ -799,7 +817,7 @@ async function flushOfflineQueueOnce(userId) {
     } catch (error) {
       if (isStaleOfflineQueueError(error)) { droppedCount += 1; continue; }
       // Chỉ tính lần thử khi server thật sự trả lỗi (có status); lỗi mạng / phụ thuộc chưa sync thì không
-      const serverRejected = Number(error?.status || 0) >= 400;
+      const serverRejected = Number(error?.status || 0) >= 400 && ![401, 408, 429].includes(Number(error.status));
       const remapped = remapEntry(entry);
       if (serverRejected) {
         const attempts = (entry.attempts || 0) + 1;
@@ -2590,7 +2608,7 @@ async function api(path, options = {}) {
         groupId: body.groupId || null,
         scheduleMode: body.scheduleMode || 'FREE'
       });
-      clearWorkoutApiCaches(bodyUserId);
+      // Không xoá cache ở đây: history/detail/analytics đang cache là thứ duy nhất xem được khi offline
       return { id: storedSessionId || offlineSessionId, offline: true };
     }
     if (offlineQueue && method === 'POST' && path === '/api/groups') {
@@ -3582,7 +3600,7 @@ function Header({ user, boot, onLogout }) {
   const handleFailedClick = async () => {
     const n = failedCount;
     if (await dialog.confirm(t('sync_failed_prompt', n))) {
-      saveOfflineQueue(user.id, getOfflineQueue(user.id).filter((e) => e.syncStatus !== 'failed'));
+      discardFailedOfflineEntries(user.id);
       clearWorkoutApiCaches(user.id);
       cleanupStalePendingStore(user.id);
     } else {
