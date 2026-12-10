@@ -56,6 +56,7 @@ import '@ncdai/react-wheel-picker/style.css';
 import './styles.css';
 import { createT } from './i18n.js';
 import { dataStore, initDataStorage } from './data/dataStore.js';
+import { deriveSyncState, discardEntry, discardFailedEntries, entryLabelKey, exportOutboxJson, retryFailedEntries } from './data/syncState.js';
 import { BODY_HIGHLIGHTER_PATHS } from './bodyHighlighterPaths.js';
 import { MUSCLE_DISPLAY_NAMES, MUSCLE_DISPLAY_NAMES_VI, addMuscleScore } from './muscleMapping.js';
 import {
@@ -293,6 +294,7 @@ function useLiveSync(userId, onRefresh) {
         try {
           const data = JSON.parse(e.data);
           if (data.type === 'refresh') onRefresh(data);
+          if (data.type === 'session-replaced') setSync({ authBlocked: 'SESSION_REPLACED' });
         } catch {}
       };
       es.onerror = () => {
@@ -649,29 +651,33 @@ function addToOfflineQueue(userId, entry) {
 const flushInFlight = new Map();
 const MAX_SYNC_ATTEMPTS = 5;
 
-// Bỏ các mục lỗi + những mục phụ thuộc vào chúng (log/complete của session offline, mục của group/routine offline),
-// nếu không chúng sẽ kẹt mãi ở trạng thái "chờ sync"
-function discardFailedOfflineEntries(userId) {
-  const queue = getOfflineQueue(userId);
-  const failedEntries = queue.filter((e) => e.syncStatus === 'failed');
-  const deadSessions = new Set(failedEntries.filter((e) => e.type === 'createSession').map((e) => String(e.sessionId)));
-  const deadGroups = new Set(failedEntries.filter((e) => e.type === 'createGroup').map((e) => String(e.groupId)));
-  const deadRoutines = new Set(failedEntries.filter((e) => e.type === 'routineOp' && e.op === 'create').map((e) => String(e.routineId)));
-  const keep = queue.filter((e) => {
-    if (e.syncStatus === 'failed') return false;
-    if (e.type !== 'createSession' && e.sessionId !== undefined && deadSessions.has(String(e.sessionId))) return false;
-    if (e.groupId !== undefined && deadGroups.has(String(e.groupId))) return false;
-    if (Array.isArray(e.groupIds) && e.groupIds.some((id) => deadGroups.has(String(id)))) return false;
-    if (e.routineId !== undefined && deadRoutines.has(String(e.routineId))) return false;
-    return true;
-  });
-  saveOfflineQueue(userId, keep);
+// Trạng thái chạy của bộ đồng bộ (cho UI): đang gửi, hoặc bị chặn do phiên không còn hợp lệ
+const syncRuntime = { flushing: false, authBlocked: null };
+const syncListeners = new Set();
+function setSync(patch) {
+  let changed = false;
+  for (const [key, value] of Object.entries(patch)) {
+    if (syncRuntime[key] !== value) { syncRuntime[key] = value; changed = true; }
+  }
+  if (changed) syncListeners.forEach((fn) => { try { fn(); } catch {} });
+}
+function useSyncRuntime() {
+  const [, force] = useState(0);
+  useEffect(() => {
+    const fn = () => force((v) => v + 1);
+    syncListeners.add(fn);
+    return () => { syncListeners.delete(fn); };
+  }, []);
+  return syncRuntime;
 }
 
 function flushOfflineQueue(userId) {
   const key = String(userId);
   if (flushInFlight.has(key)) return flushInFlight.get(key);
-  const run = () => flushOfflineQueueOnce(userId);
+  const run = async () => {
+    setSync({ flushing: true });
+    try { return await flushOfflineQueueOnce(userId); } finally { setSync({ flushing: false }); }
+  };
   const task = (typeof navigator !== 'undefined' && navigator.locks?.request
     ? navigator.locks.request(`gym-flush-${key}`, run)
     : run()
@@ -816,6 +822,13 @@ async function flushOfflineQueueOnce(userId) {
         await fapi(`/api/sessions/${sessionRef(entry.sessionId)}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       }
     } catch (error) {
+      if (Number(error?.status) === 401) {
+        // Phiên không còn hợp lệ: dừng hẳn, giữ nguyên mọi thao tác còn lại (không tính là lần thử)
+        setSync({ authBlocked: error.code === 'SESSION_REPLACED' ? 'SESSION_REPLACED' : 'UNAUTHORIZED' });
+        const rest = queue.slice(queue.indexOf(entry));
+        for (const item of rest) { failed.push(item); failedOriginalKeys.push(JSON.stringify(item)); }
+        break;
+      }
       if (isStaleOfflineQueueError(error)) { droppedCount += 1; continue; }
       // Chỉ tính lần thử khi server thật sự trả lỗi (có status); lỗi mạng thì không
       const serverRejected = Number(error?.status || 0) >= 400 && ![401, 408, 429].includes(Number(error.status));
@@ -844,6 +857,7 @@ async function flushOfflineQueueOnce(userId) {
     try { window.dispatchEvent(new CustomEvent('gym-sync-dropped', { detail: { count: droppedCount } })); } catch {}
   }
   if (failed.length !== queue.length) {
+    setSync({ authBlocked: null });
     clearWorkoutApiCaches(userId);
     // Sync xong → fetch lại để gymStore replace tempId bằng realId + clear pending markers
     await Promise.all([
@@ -2511,7 +2525,7 @@ function setAuthToken(token, remember = true) {
   try {
     localStorage.removeItem(AUTH_TOKEN_KEY);
     sessionStorage.removeItem(AUTH_TOKEN_KEY);
-    if (token) (remember ? localStorage : sessionStorage).setItem(AUTH_TOKEN_KEY, token);
+    if (token) { (remember ? localStorage : sessionStorage).setItem(AUTH_TOKEN_KEY, token); setSync({ authBlocked: null }); }
   } catch {}
 }
 function clearAuthToken() { setAuthToken('', true); }
@@ -2566,6 +2580,13 @@ function formatRestTime(seconds) {
   return seconds < 0 ? `-${text}` : text;
 }
 
+// Server vẫn tới được và trả lỗi thật => ném lỗi. Mất mạng, hoặc phiên bị thiết bị khác thay thế => xếp hàng để gửi sau.
+async function shouldRethrowApiError(err, browserOffline) {
+  if (browserOffline) return false;
+  if (err?.code === 'SESSION_REPLACED') return false;
+  return checkServerAvailable(1000);
+}
+
 async function api(path, options = {}) {
   const isGet = !options.method || options.method === 'GET';
   const method = (options.method || 'GET').toUpperCase();
@@ -2588,9 +2609,15 @@ async function api(path, options = {}) {
       try { errorBody = await response.json(); } catch {}
       const apiError = new Error(errorBody.error || `HTTP ${response.status}`);
       apiError.status = response.status;
+      apiError.code = errorBody.code;
       if (response.status === 401 && path !== '/api/login') {
-        clearAuthToken();
-        try { window.dispatchEvent(new Event('gym-auth-expired')); } catch {}
+        if (errorBody.code === 'SESSION_REPLACED') {
+          // Thiết bị khác đã đăng nhập: giữ nguyên token/hàng đợi, chặn đồng bộ và hỏi người dùng
+          setSync({ authBlocked: 'SESSION_REPLACED' });
+        } else {
+          clearAuthToken();
+          try { window.dispatchEvent(new Event('gym-auth-expired')); } catch {}
+        }
       }
       throw apiError;
     }
@@ -2621,7 +2648,7 @@ async function api(path, options = {}) {
       try { window.dispatchEvent(new Event('gym-network-failure')); } catch {}
     }
     if (offlineQueue && method === 'POST' && path === '/api/sessions') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const bodyUserId = userIdFromRequestOptions(options) || 1;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
@@ -2637,7 +2664,7 @@ async function api(path, options = {}) {
       return { id: storedSessionId || offlineSessionId, offline: true };
     }
     if (offlineQueue && method === 'POST' && path === '/api/groups') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2656,7 +2683,7 @@ async function api(path, options = {}) {
     }
     const manualSetMatch = path.match(/^\/api\/exercises\/([^/]+)\/manual-set/);
     if (offlineQueue && method === 'PUT' && manualSetMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const exerciseId = decodeURIComponent(manualSetMatch[1]);
@@ -2666,7 +2693,7 @@ async function api(path, options = {}) {
     }
     const preferencesMatch = path.match(/^\/api\/exercises\/([^/]+)\/preferences/);
     if (offlineQueue && method === 'PUT' && preferencesMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const exerciseId = decodeURIComponent(preferencesMatch[1]);
@@ -2678,7 +2705,7 @@ async function api(path, options = {}) {
     }
     const logMatch = path.match(/^\/api\/logs\/([^/?]+)/);
     if (offlineQueue && method === 'PATCH' && logMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const logId = decodeURIComponent(logMatch[1]);
@@ -2688,14 +2715,14 @@ async function api(path, options = {}) {
       return { ok: true, offline: true };
     }
     if (offlineQueue && method === 'DELETE' && logMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const logId = decodeURIComponent(logMatch[1]);
       addToOfflineQueue(userId, { type: 'logDelete', logId });
       return { ok: true, offline: true };
     }
     if (offlineQueue && method === 'POST' && path.startsWith('/api/weekly/reset')) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       addToOfflineQueue(userId, { type: 'resetWeekly' });
       // Optimistic: set weekly counters về 0 trong dashboard cache
@@ -2711,7 +2738,7 @@ async function api(path, options = {}) {
       return { ok: true, offline: true };
     }
     if (offlineQueue && method === 'PATCH' && path === '/api/settings') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = Number(body.userId || userIdFromRequestOptions(options) || userIdFromApiPath(path));
@@ -2722,7 +2749,7 @@ async function api(path, options = {}) {
     }
     const sessionDeleteMatch = path.match(/\/api\/sessions\/(\d+)(?:\?|$)/);
     if (offlineQueue && method === 'DELETE' && sessionDeleteMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const sessionId = Number(sessionDeleteMatch[1]);
       addToOfflineQueue(userId, { type: 'deleteSession', sessionId });
@@ -2732,7 +2759,7 @@ async function api(path, options = {}) {
     }
     const deleteCustomExerciseMatch = path.match(/\/api\/exercises\/([^/]+)\/custom(?:\?|$)/);
     if (offlineQueue && method === 'DELETE' && deleteCustomExerciseMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const exerciseId = decodeURIComponent(deleteCustomExerciseMatch[1]);
       addToOfflineQueue(userId, { type: 'deleteCustomExercise', exerciseId });
@@ -2741,7 +2768,7 @@ async function api(path, options = {}) {
     }
     const addGroupExerciseMatch = path.match(/\/api\/groups\/(\d+)\/exercises$/);
     if (offlineQueue && method === 'POST' && addGroupExerciseMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2759,7 +2786,7 @@ async function api(path, options = {}) {
     }
     const addOfflineGroupExerciseMatch = path.match(/\/api\/groups\/([^/]+)\/exercises$/);
     if (offlineQueue && method === 'POST' && addOfflineGroupExerciseMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2776,7 +2803,7 @@ async function api(path, options = {}) {
     }
     const removeGroupExerciseMatch = path.match(/\/api\/groups\/(\d+)\/exercises\/([^/?]+)/);
     if (offlineQueue && method === 'DELETE' && removeGroupExerciseMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const groupId = Number(removeGroupExerciseMatch[1]);
       const exerciseId = decodeURIComponent(removeGroupExerciseMatch[2]);
@@ -2793,7 +2820,7 @@ async function api(path, options = {}) {
     }
     const removeOfflineGroupExerciseMatch = path.match(/\/api\/groups\/([^/]+)\/exercises\/([^/?]+)/);
     if (offlineQueue && method === 'DELETE' && removeOfflineGroupExerciseMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const groupId = decodeURIComponent(removeOfflineGroupExerciseMatch[1]);
       const exerciseId = decodeURIComponent(removeOfflineGroupExerciseMatch[2]);
@@ -2809,7 +2836,7 @@ async function api(path, options = {}) {
     }
     const reorderGroupExerciseMatch = path.match(/\/api\/groups\/([^/]+)\/exercises-order$/);
     if (offlineQueue && method === 'PATCH' && reorderGroupExerciseMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2820,7 +2847,7 @@ async function api(path, options = {}) {
     }
     const updateGroupMatch = path.match(/\/api\/groups\/([^/?]+)(?:\?|$)/);
     if (offlineQueue && method === 'PATCH' && updateGroupMatch && !path.includes('/exercises') && path !== '/api/groups-order') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2841,7 +2868,7 @@ async function api(path, options = {}) {
       return { ok: true, offline: true };
     }
     if (offlineQueue && method === 'PATCH' && path === '/api/groups-order') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2850,7 +2877,7 @@ async function api(path, options = {}) {
       return { ok: true, offline: true };
     }
     if (offlineQueue && method === 'PATCH' && path === '/api/routines-order') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2861,7 +2888,7 @@ async function api(path, options = {}) {
     // DELETE /api/groups/:id — xoá cả group
     const deleteGroupMatch = path.match(/\/api\/groups\/([^/?]+)(?:\?|$)/);
     if (offlineQueue && method === 'DELETE' && deleteGroupMatch && !path.includes('/exercises')) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const groupId = decodeURIComponent(deleteGroupMatch[1]);
       addToOfflineQueue(userId, { type: 'deleteGroup', groupId });
@@ -2884,7 +2911,7 @@ async function api(path, options = {}) {
       return { ok: true, offline: true };
     }
     if (offlineQueue && method === 'POST' && path === '/api/schedule-rules') {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2922,7 +2949,7 @@ async function api(path, options = {}) {
     }
     const deleteRuleMatch = path.match(/\/api\/schedule-rules\/([^/?]+)/);
     if (offlineQueue && method === 'DELETE' && deleteRuleMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
       const ruleId = decodeURIComponent(deleteRuleMatch[1]);
       addToOfflineQueue(userId, { type: 'deleteScheduleRule', ruleId });
@@ -2937,7 +2964,7 @@ async function api(path, options = {}) {
     // Routine: tạo/sửa/xóa/thêm bớt nhóm/đổi thứ tự nhóm
     const routinePathMatch = path.match(/^\/api\/routines(?:\/([^/?]+))?(?:\/(groups-order|groups))?(?:\/([^/?]+))?/);
     if (offlineQueue && !isGet && routinePathMatch && path !== '/api/routines-order' && !path.startsWith('/api/routines-order')) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2972,7 +2999,7 @@ async function api(path, options = {}) {
     // Cân nặng cơ thể
     const bodyWeightMatch = path.match(/^\/api\/body-weight(?:\/([^/?]+))?(?:\?|$)/);
     if (offlineQueue && !isGet && bodyWeightMatch && !path.startsWith('/api/body-weight/recent')) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || userIdFromApiPath(path);
@@ -2995,7 +3022,7 @@ async function api(path, options = {}) {
     // Ghi chú bài tập
     const noteMatch = path.match(/^\/api\/exercises\/([^/?]+)\/note/);
     if (offlineQueue && method === 'PUT' && noteMatch) {
-      if (!browserOffline && await checkServerAvailable(1000)) throw err;
+      if (await shouldRethrowApiError(err, browserOffline)) throw err;
       let body = {};
       try { body = JSON.parse(options.body || '{}'); } catch {}
       const userId = userIdFromRequestOptions(options) || 1;
@@ -3244,6 +3271,7 @@ function App() {
   const [tab, setTab] = useState('home');
   const { online: isServerOnline, forceCheck: recheckServer } = useServerStatus();
   const wasOnlineRef = React.useRef(isServerOnline);
+  const syncState = useSyncRuntime();
 
   // Migrate + cleanup stale pending khi app mount
   useEffect(() => {
@@ -3461,9 +3489,12 @@ function App() {
     setTab('start');
   };
 
+  const logoutNow = () => { localStorage.removeItem('familyGymUser'); sessionStorage.removeItem('familyGymUser'); clearAuthToken(); setUser(null); };
+
   return (
     <LangContext.Provider value={t}>
     <div className="min-h-screen bg-app text-slate-950">
+      {syncState.authBlocked === 'SESSION_REPLACED' && <SessionReplacedScreen user={user} onLogout={logoutNow} />}
       <main className="mx-auto min-h-screen w-full max-w-md bg-[#f4f6f1] px-4 pb-40 pt-5 text-slate-950 md:max-w-6xl md:px-8">
         {workout ? (
           <ErrorBoundary t={t} onExit={closeWorkout}>
@@ -3597,6 +3628,131 @@ function Login({ onLogin }) {
   );
 }
 
+function formatBytes(n) {
+  if (!n) return '0 MB';
+  return `${(n / (1024 * 1024)).toFixed(n > 1024 * 1024 * 100 ? 0 : 1)} MB`;
+}
+
+// Trung tâm đồng bộ: xem từng thao tác đang chờ/lỗi, thử lại, bỏ, xuất JSON, xem dung lượng lưu trữ
+function SyncCenter({ userId, online, onClose }) {
+  const t = useLang();
+  const dialog = useAppDialog();
+  const runtime = useSyncRuntime();
+  const [entries, setEntries] = useState(() => getOfflineQueue(userId));
+  const [storage, setStorage] = useState({ usage: 0, quota: 0, ratio: 0 });
+  useEffect(() => {
+    const refresh = () => setEntries(getOfflineQueue(userId));
+    const timer = setInterval(refresh, 1000);
+    refresh();
+    dataStore.estimate().then(setStorage);
+    return () => clearInterval(timer);
+  }, [userId, runtime.flushing]);
+  const sync = deriveSyncState({ online, flushing: runtime.flushing, authBlocked: runtime.authBlocked, entries });
+  const apply = (queue) => { saveOfflineQueue(userId, queue); cleanupStalePendingStore(userId); setEntries(queue); };
+  const retryAll = () => { apply(retryFailedEntries(getOfflineQueue(userId))); flushOfflineQueue(userId).catch(() => {}); };
+  const retryOne = (opId) => { apply(retryFailedEntries(getOfflineQueue(userId), opId)); flushOfflineQueue(userId).catch(() => {}); };
+  const discardOne = async (opId) => {
+    if (await dialog.confirm(t('sync_discard_confirm'))) apply(discardEntry(getOfflineQueue(userId), opId));
+  };
+  const discardFailed = async () => {
+    if (await dialog.confirm(t('sync_failed_prompt', sync.failed))) apply(discardFailedEntries(getOfflineQueue(userId)));
+  };
+  const exportJson = () => {
+    const blob = new Blob([exportOutboxJson(getOfflineQueue(userId), { userId, app: `Gym Note v${__APP_VERSION__}` })], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `gym-note-outbox-${userId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const status = dataStore.status;
+  return (
+    <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" onClick={onClose} data-testid="sync-center">
+      <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-2xl bg-white p-4 text-slate-900 shadow-xl" onClick={(event) => event.stopPropagation()}>
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-bold">{t('sync_center_title')}</h2>
+          <button className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+        <p className="mt-1 text-sm font-semibold" data-testid="sync-state-label">{t(`sync_state_long_${sync.state}`, sync.pending, sync.failed)}</p>
+        {entries.length === 0 && <p className="mt-3 text-sm text-slate-500">{t('sync_center_empty')}</p>}
+        <ul className="mt-3 space-y-2">
+          {entries.map((entry) => (
+            <li key={entry.opId} className={`rounded-lg border p-2 text-sm ${entry.syncStatus === 'failed' ? 'border-red-300 bg-red-50' : 'border-slate-200'}`} data-testid="sync-entry">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">{t(entryLabelKey(entry)) === entryLabelKey(entry) ? entry.type : t(entryLabelKey(entry))}</span>
+                <span className={`text-[10px] font-bold ${entry.syncStatus === 'failed' ? 'text-red-700' : 'text-sky-700'}`}>{entry.syncStatus === 'failed' ? t('sync_entry_failed') : t('sync_entry_pending')}</span>
+              </div>
+              <div className="text-xs text-slate-500">{entry.queuedAt ? new Date(entry.queuedAt).toLocaleString() : ''}{entry.attempts ? ` · ${t('sync_entry_attempts', entry.attempts)}` : ''}</div>
+              {entry.lastError && <div className="mt-1 break-words text-xs text-red-700">{entry.lastError}</div>}
+              <div className="mt-2 flex gap-2">
+                {entry.syncStatus === 'failed' && <button className="chip" onClick={() => retryOne(entry.opId)}>{t('sync_retry')}</button>}
+                <button className="chip" onClick={() => discardOne(entry.opId)} data-testid="sync-discard">{t('sync_discard')}</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button className="primary" onClick={retryAll} disabled={entries.length === 0}>{t('sync_retry_all')}</button>
+          {sync.failed > 0 && <button className="danger-btn" onClick={discardFailed}>{t('sync_discard_failed')}</button>}
+          <button className="chip" onClick={exportJson} disabled={entries.length === 0}>{t('sync_export')}</button>
+        </div>
+        <div className="mt-4 border-t border-slate-200 pt-2 text-xs text-slate-500">
+          <div>{t('sync_storage', formatBytes(storage.usage), formatBytes(storage.quota))}{storage.ratio > 0.8 ? ` · ${t('sync_storage_low')}` : ''}</div>
+          {status.degraded && <div className="mt-1 font-semibold text-red-700">{t('sync_storage_degraded')}</div>}
+          {status.restoredOutbox > 0 && <div className="mt-1">{t('sync_storage_restored', status.restoredOutbox)}</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Phiên bị thiết bị khác thay thế: giữ nguyên hàng đợi, cho đăng nhập lại để gửi tiếp (đẩy thiết bị kia ra) hoặc bỏ
+function SessionReplacedScreen({ user, onLogout }) {
+  const t = useLang();
+  const dialog = useAppDialog();
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const count = getOfflineQueue(user.id).length;
+  const relogin = async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const result = await api('/api/login', { method: 'POST', body: JSON.stringify({ username: user.username, password }) });
+      setAuthToken(result.token, Boolean(localStorage.getItem('familyGymUser')));
+      setSync({ authBlocked: null });
+      await flushOfflineQueue(user.id).catch(() => {});
+      scheduleWarmOfflineData(user.id, 300);
+    } catch (err) {
+      setError(err?.status === 401 ? (err.message || t('sync_relogin_failed')) : t('sync_relogin_failed'));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const discard = async () => {
+    if (!(await dialog.confirm(t('sync_replaced_discard_confirm', count)))) return;
+    saveOfflineQueue(user.id, []);
+    cleanupStalePendingStore(user.id);
+    setSync({ authBlocked: null });
+    onLogout();
+  };
+  return (
+    <div className="fixed inset-0 z-[10001] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm" data-testid="session-replaced">
+      <form onSubmit={relogin} className="w-full max-w-sm rounded-2xl bg-white p-5 text-slate-900 shadow-xl">
+        <h2 className="text-lg font-bold">{t('sync_replaced_title')}</h2>
+        <p className="mt-2 text-sm">{t('sync_replaced_body', count)}</p>
+        <label className="label mt-3">{t('login_password')}</label>
+        <input className="input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} data-testid="relogin-password" />
+        {error && <p className="mt-2 text-sm text-red-600">{error}</p>}
+        <button className="primary mt-3" disabled={busy || !password} data-testid="relogin-submit">{t('sync_relogin')}</button>
+        <button type="button" className="danger-btn mt-2 w-full" onClick={discard}>{t('sync_replaced_discard')}</button>
+      </form>
+    </div>
+  );
+}
+
 function Header({ user, boot, onLogout }) {
   const t = useLang();
   const [now, setNow] = useState(new Date());
@@ -3626,25 +3782,17 @@ function Header({ user, boot, onLogout }) {
   }, [open]);
 
   const dialog = useAppDialog();
-  const { pendingCount, failedCount } = useMemo(() => {
-    try {
-      const q = getOfflineQueue(user.id);
-      const failedN = q.filter((e) => e.syncStatus === 'failed').length;
-      return { pendingCount: q.length - failedN, failedCount: failedN };
-    } catch { return { pendingCount: 0, failedCount: 0 }; }
-  }, [user.id, serverOnline, now]);
+  const runtime = useSyncRuntime();
+  const [syncOpen, setSyncOpen] = useState(false);
+  const entries = useMemo(() => {
+    try { return getOfflineQueue(user.id); } catch { return []; }
+  }, [user.id, serverOnline, now, runtime.flushing, runtime.authBlocked]);
+  const sync = deriveSyncState({ online: serverOnline, flushing: runtime.flushing, authBlocked: runtime.authBlocked, entries });
 
-  const handleFailedClick = async () => {
-    const n = failedCount;
-    if (await dialog.confirm(t('sync_failed_prompt', n))) {
-      discardFailedOfflineEntries(user.id);
-      clearWorkoutApiCaches(user.id);
-      cleanupStalePendingStore(user.id);
-    } else {
-      // Giữ lại: đặt lại bộ đếm để thử đồng bộ lại
-      saveOfflineQueue(user.id, getOfflineQueue(user.id).map((e) => e.syncStatus === 'failed' ? { ...e, syncStatus: 'pending', attempts: 0 } : e));
-      flushOfflineQueue(user.id).catch(() => {});
-    }
+  const logout = async () => {
+    // Hàng đợi chưa gửi được GIỮ LẠI khi đăng xuất và gửi tiếp ở lần đăng nhập sau; báo cho người dùng biết
+    if (entries.length > 0 && !(await dialog.confirm(t('sync_logout_warning', entries.length)))) return;
+    onLogout();
   };
 
   useEffect(() => {
@@ -3666,15 +3814,16 @@ function Header({ user, boot, onLogout }) {
             <span className={`h-1.5 w-1.5 rounded-full ${serverOnline ? 'bg-emerald-500' : 'bg-amber-500'}`} />
             {serverOnline ? t('status_online') : t('status_offline')}
           </span>
-          {failedCount > 0 && (
-            <button type="button" onClick={handleFailedClick} className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700" title={t('sync_failed_title')}>
-              ⚠ {t('sync_failed', failedCount)}
+          {sync.state !== 'ok' && (sync.state !== 'offline' || sync.total > 0) && (
+            <button
+              type="button"
+              data-testid="sync-badge"
+              onClick={() => setSyncOpen(true)}
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${sync.state === 'error' || sync.state === 'auth' ? 'bg-red-100 text-red-700' : 'bg-sky-100 text-sky-700'}`}
+              title={t('sync_center_title')}
+            >
+              {sync.state === 'error' ? '⚠' : sync.state === 'auth' ? '🔒' : '⟲'} {t(`sync_state_${sync.state}`, sync.state === 'error' ? sync.failed : sync.total)}
             </button>
-          )}
-          {pendingCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700" title={t('pending_changes_title')}>
-              ⟲ {t('pending_changes', pendingCount)}
-            </span>
           )}
         </div>
         <p className="text-sm text-teal-950">{getModeLabels(t)[boot.settings.schedule_mode]} · {t('exercises_count', boot.exerciseCount)}</p>
@@ -3686,10 +3835,11 @@ function Header({ user, boot, onLogout }) {
         <span className="mt-0.5 text-[10px] font-semibold text-slate-400">{`v${__APP_VERSION__}`}</span>
         {open && (
           <div className="avatar-menu">
-            <button onClick={onLogout}><LogOut size={17} /> {t('logout')}</button>
+            <button onClick={logout}><LogOut size={17} /> {t('logout')}</button>
           </div>
         )}
       </div>
+      {syncOpen && <SyncCenter userId={user.id} online={serverOnline} onClose={() => setSyncOpen(false)} />}
     </header>
   );
 }
@@ -3838,7 +3988,7 @@ function BodyWeightHistoryRow({ row, settings, onSaved, onOpenReport }) {
 
   return (
     <div className="grid grid-cols-[1fr_auto_auto_auto] items-center gap-2 border-b border-stone-100 py-2 text-sm last:border-b-0">
-      <span className="font-semibold text-slate-700">{formatDate(row.logged_at, settings)}</span>
+      <span className="font-semibold text-slate-700">{formatDate(row.logged_at, settings)}{row.syncStatus === 'pending' && <span className="ml-1 shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-700" title="Pending sync" data-testid="pending-badge">⟲</span>}</span>
       <button type="button" className="font-black text-slate-950" title={t('bw_edit')} onClick={() => setEditing(true)}>
         {row.weight} {row.unit}
       </button>
@@ -6659,7 +6809,7 @@ function Builder({ userId, boot, onStart, onChanged }) {
                       </div>
                     ) : (
                       <>
-                        <h3 className="break-words font-bold leading-tight">{routine.name}</h3>
+                        <h3 className="break-words font-bold leading-tight">{routine.name}{(routine.syncStatus === 'pending' || getOfflineQueue(userId).some((e) => e.type === 'routineOp' && String(e.routineId) === String(routine.id))) && <span className="ml-1 shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-700" title="Pending sync" data-testid="pending-badge">⟲</span>}</h3>
                         <p className="mt-0.5 text-xs text-slate-500">{(routine.groups || []).length} group · {t('builder_exercises_count', (routine.exercises || []).length)}</p>
                       </>
                     )}
@@ -7864,7 +8014,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       result = await api(`/api/sessions/${workout.sessionId}/logs`, { method: 'POST', body: JSON.stringify({ userId, exerciseId: exercise.id, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) }) });
       await saveWeightPreference({ defaultReps: set.reps, defaultWeightKg: logWeightKg, weightMode, logTemplate, metricSchema, inputOptions });
     } catch (error) {
-      if (await checkServerAvailable(1000)) throw error;
+      if (error?.code !== 'SESSION_REPLACED' && await checkServerAvailable(1000)) throw error;
       const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
       result = { id: tempId };
@@ -7927,7 +8077,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     try {
       result = await api(`/api/sessions/${workout.sessionId}/complete`, { method: 'POST', body: JSON.stringify({ userId }) });
     } catch (error) {
-      if (await checkServerAvailable(1000)) throw error;
+      if (error?.code !== 'SESSION_REPLACED' && await checkServerAvailable(1000)) throw error;
       addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId });
     }
     localStorage.removeItem(`familyGymWorkout:${userId}`);
