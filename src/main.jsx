@@ -642,6 +642,8 @@ function addToOfflineQueue(userId, entry) {
 }
 // Chỉ cho một lần flush chạy tại một thời điểm (cả giữa các tab) để không gửi trùng set/buổi tập
 const flushInFlight = new Map();
+const MAX_SYNC_ATTEMPTS = 5;
+
 function flushOfflineQueue(userId) {
   const key = String(userId);
   if (flushInFlight.has(key)) return flushInFlight.get(key);
@@ -659,6 +661,7 @@ async function flushOfflineQueueOnce(userId) {
   if (!queue.length) return 0;
   const failed = [];
   const failedOriginalKeys = [];
+  let droppedCount = 0;
   const localSessionIds = new Set(queue.filter((entry) => entry.type === 'createSession').map((entry) => Number(entry.sessionId)));
   const sessionIdMap = new Map();
   const groupIdMap = new Map();
@@ -794,8 +797,17 @@ async function flushOfflineQueueOnce(userId) {
         await api(`/api/sessions/${sessionId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       }
     } catch (error) {
-      if (isStaleOfflineQueueError(error)) continue;
-      failed.push(remapEntry(entry));
+      if (isStaleOfflineQueueError(error)) { droppedCount += 1; continue; }
+      // Chỉ tính lần thử khi server thật sự trả lỗi (có status); lỗi mạng / phụ thuộc chưa sync thì không
+      const serverRejected = Number(error?.status || 0) >= 400;
+      const remapped = remapEntry(entry);
+      if (serverRejected) {
+        const attempts = (entry.attempts || 0) + 1;
+        remapped.attempts = attempts;
+        remapped.lastError = String(error?.message || '').slice(0, 200);
+        if (attempts >= MAX_SYNC_ATTEMPTS) remapped.syncStatus = 'failed';
+      }
+      failed.push(remapped);
       failedOriginalKeys.push(JSON.stringify(entry));
     }
   }
@@ -807,6 +819,9 @@ async function flushOfflineQueueOnce(userId) {
   const stillPresentFailed = failed.filter((_, i) => currentKeys.has(failedOriginalKeys[i]));
   const addedDuringFlush = currentQueue.filter((entry) => !snapshotKeys.has(JSON.stringify(entry))).map(remapEntry);
   saveOfflineQueue(userId, [...stillPresentFailed, ...addedDuringFlush]);
+  if (droppedCount > 0) {
+    try { window.dispatchEvent(new CustomEvent('gym-sync-dropped', { detail: { count: droppedCount } })); } catch {}
+  }
   if (failed.length !== queue.length) {
     clearWorkoutApiCaches(userId);
     // Sync xong → fetch lại để gymStore replace tempId bằng realId + clear pending markers
@@ -3555,9 +3570,33 @@ function Header({ user, boot, onLogout }) {
     };
   }, [open]);
 
-  const pendingCount = useMemo(() => {
-    try { return getOfflineQueue(user.id).length; } catch { return 0; }
+  const dialog = useAppDialog();
+  const { pendingCount, failedCount } = useMemo(() => {
+    try {
+      const q = getOfflineQueue(user.id);
+      const failedN = q.filter((e) => e.syncStatus === 'failed').length;
+      return { pendingCount: q.length - failedN, failedCount: failedN };
+    } catch { return { pendingCount: 0, failedCount: 0 }; }
   }, [user.id, serverOnline, now]);
+
+  const handleFailedClick = async () => {
+    const n = failedCount;
+    if (await dialog.confirm(t('sync_failed_prompt', n))) {
+      saveOfflineQueue(user.id, getOfflineQueue(user.id).filter((e) => e.syncStatus !== 'failed'));
+      clearWorkoutApiCaches(user.id);
+      cleanupStalePendingStore(user.id);
+    } else {
+      // Giữ lại: đặt lại bộ đếm để thử đồng bộ lại
+      saveOfflineQueue(user.id, getOfflineQueue(user.id).map((e) => e.syncStatus === 'failed' ? { ...e, syncStatus: 'pending', attempts: 0 } : e));
+      flushOfflineQueue(user.id).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    const onDropped = (event) => dialog.alert(t('sync_dropped', event.detail?.count || 0));
+    window.addEventListener('gym-sync-dropped', onDropped);
+    return () => window.removeEventListener('gym-sync-dropped', onDropped);
+  }, [dialog, t]);
 
   return (
     <header className="mb-5 flex items-center justify-between">
@@ -3572,6 +3611,11 @@ function Header({ user, boot, onLogout }) {
             <span className={`h-1.5 w-1.5 rounded-full ${serverOnline ? 'bg-emerald-500' : 'bg-amber-500'}`} />
             {serverOnline ? t('status_online') : t('status_offline')}
           </span>
+          {failedCount > 0 && (
+            <button type="button" onClick={handleFailedClick} className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700" title={t('sync_failed_title')}>
+              ⚠ {t('sync_failed', failedCount)}
+            </button>
+          )}
           {pendingCount > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700" title={t('pending_changes_title')}>
               ⟲ {t('pending_changes', pendingCount)}

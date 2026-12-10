@@ -328,6 +328,10 @@
     status_offline: 'Offline',
     pending_changes_title: 'Pending changes to sync',
     pending_changes: (n) => `${n} pending`,
+    sync_failed: (n) => `${n} failed`,
+    sync_failed_title: 'Changes the server rejected repeatedly',
+    sync_failed_prompt: (n) => `${n} change(s) could not be synced after several tries. OK = discard them, Cancel = keep and retry later.`,
+    sync_dropped: (n) => `${n} offline change(s) were skipped because the server no longer accepts them (deleted or invalid)`,
     // workout logger offline
     workout_offline_loading: 'Offline — loading from cache, please wait...',
     // set button titles
@@ -667,6 +671,10 @@
     status_offline: 'Offline',
     pending_changes_title: 'Số thay đổi chờ đồng bộ',
     pending_changes: (n) => `${n} chờ sync`,
+    sync_failed: (n) => `${n} lỗi sync`,
+    sync_failed_title: 'Thay đổi bị server từ chối nhiều lần',
+    sync_failed_prompt: (n) => `${n} thay đổi không đồng bộ được sau nhiều lần thử. OK = xoá bỏ, Huỷ = giữ lại và thử sau.`,
+    sync_dropped: (n) => `${n} thay đổi offline bị bỏ qua vì server không còn chấp nhận (đã xoá hoặc không hợp lệ)`,
     workout_offline_loading: 'Offline — đang tải từ cache, vui lòng đợi...',
     set_complete_previous_first: (n) => `Hoàn thành Set ${n} trước`,
     set_undo_later_first: 'Bỏ Set sau trước',
