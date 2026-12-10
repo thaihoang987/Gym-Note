@@ -5,15 +5,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { authVersion, db, getExerciseTranslation, hashPassword, importHasaneyldrmDataset, migrate, publicExercise, rootDir, uploadDir, verifyPassword } from './db.js';
+import { authVersion, dataDir, db, getExerciseTranslation, hashPassword, importHasaneyldrmDataset, migrate, publicExercise, rootDir, uploadDir, verifyPassword } from './db.js';
 import { distanceBucket, normalizeLogTemplate, templateDefaultMetrics, templateHasReps, templateHasWeight, templatePrimaryChain } from '../shared/logTemplates.js';
 import { BODY_COMPOSITION_METRIC_DEFS } from '../shared/bodyCompositionMetrics.js';
 import { ocrBodyCompositionImage } from './ocr.js';
+import { SCHEMA_VERSION, installClientRefResolver, installErrorCodes, installOpIdempotency, newClientRefStore, newSessionId, pruneAppliedOps } from './offlineSupport.js';
 
 const app = express();
 const port = process.env.PORT || 3001;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const logDir = path.join(rootDir, 'data', 'logs');
+const logDir = path.join(dataDir, 'logs');
 const serverLogPath = path.join(logDir, 'server.log');
 app.set('trust proxy', true);
 
@@ -44,11 +45,19 @@ process.on('unhandledRejection', (reason) => {
 
 migrate();
 if (db.prepare('SELECT COUNT(*) AS total FROM exercises').get().total === 0) {
-  const count = importHasaneyldrmDataset();
-  console.log(`Imported ${count} exercises from hasaneyldrm dataset.`);
+  try {
+    const count = importHasaneyldrmDataset();
+    console.log(`Imported ${count} exercises from hasaneyldrm dataset.`);
+  } catch (error) {
+    // Không có dataset (vd môi trường test): vẫn chạy, danh mục bài tập để trống
+    console.warn(`Skipped exercise dataset import: ${error.message}`);
+  }
 }
+pruneAppliedOps(db);
+setInterval(() => pruneAppliedOps(db), 6 * 60 * 60 * 1000).unref();
 
 app.use(cors());
+installErrorCodes(app);
 app.use(express.json({ limit: '200mb' }));
 app.use('/media', express.static(path.join(rootDir, 'hasaneyldrm-exercises-dataset')));
 app.use('/uploads', express.static(uploadDir));
@@ -58,7 +67,7 @@ app.use('/uploads', express.static(uploadDir));
 // nên token cũ tự vô hiệu. Danh tính chỉ lấy từ token, KHÔNG tin userId do client gửi.
 function loadAuthSecret() {
   if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
-  const file = path.join(rootDir, 'data', 'auth-secret');
+  const file = path.join(dataDir, 'auth-secret');
   try {
     const existing = fs.readFileSync(file, 'utf8').trim();
     if (existing.length >= 32) return existing;
@@ -71,21 +80,27 @@ const AUTH_SECRET = loadAuthSecret();
 const signAuth = (body) => crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
 
 function issueToken(user) {
-  const body = Buffer.from(JSON.stringify({ u: user.id, v: authVersion(user.password_hash) })).toString('base64url');
+  const payload = { u: user.id, v: authVersion(user.password_hash) };
+  if (user.session_id) payload.s = user.session_id;
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   return `${body}.${signAuth(body)}`;
 }
 
+// Trả về { userId } nếu hợp lệ, hoặc { code } (UNAUTHORIZED | SESSION_REPLACED)
 function verifyToken(token) {
-  if (typeof token !== 'string') return null;
+  if (typeof token !== 'string') return { code: 'UNAUTHORIZED' };
   const [body, sig] = token.split('.');
-  if (!body || !sig) return null;
+  if (!body || !sig) return { code: 'UNAUTHORIZED' };
   const expected = signAuth(body);
-  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return { code: 'UNAUTHORIZED' };
   let payload;
-  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
-  const user = one('SELECT id, password_hash FROM users WHERE id = ?', [Number(payload?.u)]);
-  if (!user || authVersion(user.password_hash) !== payload.v) return null;
-  return user.id;
+  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return { code: 'UNAUTHORIZED' }; }
+  const user = one('SELECT id, password_hash, session_id FROM users WHERE id = ?', [Number(payload?.u)]);
+  if (!user || authVersion(user.password_hash) !== payload.v) return { code: 'UNAUTHORIZED' };
+  // Mỗi tài khoản chỉ có 1 phiên hợp lệ: đăng nhập ở thiết bị khác đổi session_id.
+  // Token cũ chưa có `s` chỉ còn dùng được khi chưa ai đăng nhập lại (user.session_id còn NULL).
+  if (user.session_id && payload.s !== user.session_id) return { code: 'SESSION_REPLACED' };
+  return { userId: user.id };
 }
 
 const PUBLIC_API_PATHS = new Set(['/api/login', '/api/health']);
@@ -94,11 +109,17 @@ app.use('/api', (req, res, next) => {
   if (PUBLIC_API_PATHS.has(fullPath) || req.method === 'OPTIONS') return next();
   const header = String(req.headers.authorization || '');
   const token = header.startsWith('Bearer ') ? header.slice(7) : (req.headers['x-auth-token'] || req.query.token);
-  const userId = verifyToken(String(token || ''));
-  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
-  req.authUserId = userId;
+  const verified = verifyToken(String(token || ''));
+  if (!verified.userId) {
+    const message = verified.code === 'SESSION_REPLACED' ? 'Tài khoản đang được dùng ở thiết bị khác' : 'Unauthorized';
+    return res.status(401).json({ error: message, code: verified.code });
+  }
+  req.authUserId = verified.userId;
   next();
 });
+installOpIdempotency(app, db);
+const clientRefs = newClientRefStore(db);
+installClientRefResolver(app, clientRefs);
 
 // Giới hạn đăng nhập sai: 8 lần / 10 phút cho mỗi (IP, tên đăng nhập)
 const loginFailures = new Map();
@@ -127,6 +148,13 @@ function broadcastToUser(userId, event) {
   for (const res of clients) { try { res.write(data); } catch {} }
 }
 
+function closeUserEventStreams(userId) {
+  const clients = sseClients.get(Number(userId));
+  if (!clients) return;
+  for (const res of clients) { try { res.end(); } catch {} }
+  sseClients.delete(Number(userId));
+}
+
 // Middleware: broadcast 'refresh' sau mọi write API thành công
 app.use((req, res, next) => {
   if (req.method === 'GET' || req.method === 'OPTIONS') return next();
@@ -145,6 +173,20 @@ app.use((req, res, next) => {
 function getUserId(req) {
   // Chỉ dùng danh tính đã xác thực từ token (middleware phía trên)
   return Number(req.authUserId || 0);
+}
+
+// id do client sinh (clientId trong body): gửi lại cùng clientId không tạo bản ghi trùng
+function clientIdOf(req) {
+  const value = req.body?.clientId;
+  return clientRefs.validClientId(value) ? value : null;
+}
+function reuseByClientId(req, res, kind, table, userId) {
+  const clientId = clientIdOf(req);
+  if (!clientId) return false;
+  const rowId = clientRefs.lookup(userId, clientId, kind);
+  if (rowId == null || !one(`SELECT id FROM ${table} WHERE id = ? AND user_id = ?`, [rowId, userId])) return false;
+  res.json({ id: rowId, reused: true });
+  return true;
 }
 
 function one(sql, params = []) {
@@ -1234,7 +1276,7 @@ function healthResponse(req, res) {
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
   if (req.method === 'HEAD') return res.status(204).end();
-  res.json({ ok: true, serverTime: new Date().toISOString() });
+  res.json({ ok: true, serverTime: new Date().toISOString(), schemaVersion: SCHEMA_VERSION });
 }
 
 app.head('/api/health', healthResponse);
@@ -1288,7 +1330,12 @@ app.post('/api/login', (req, res) => {
     return res.status(401).json({ error: 'Sai tài khoản hoặc mật khẩu' });
   }
   loginFailures.delete(key);
-  res.json({ user: publicUser(user), token: issueToken(user) });
+  // Đăng nhập mới = phiên mới: các thiết bị đang đăng nhập khác bị thay thế
+  const sessionId = newSessionId();
+  db.prepare('UPDATE users SET session_id = ? WHERE id = ?').run(sessionId, user.id);
+  broadcastToUser(user.id, { type: 'session-replaced' });
+  closeUserEventStreams(user.id);
+  res.json({ user: publicUser(user), token: issueToken({ ...user, session_id: sessionId }) });
 });
 
 app.post('/api/users', (req, res) => {
@@ -1626,9 +1673,11 @@ app.get('/api/groups', (req, res) => {
 app.post('/api/groups', (req, res) => {
   const userId = getUserId(req);
   requireBody(['name'], req.body);
+  if (reuseByClientId(req, res, 'groups', 'custom_groups', userId)) return;
   const result = db.prepare('INSERT INTO custom_groups (user_id, name, icon, color_hex, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?, ?)').run(userId, req.body.name.trim(), req.body.icon || '\u{1F4AA}', req.body.colorHex || '#78e0a6', req.body.isSuperset ? 1 : 0, Math.max(1, Math.min(20, Number(req.body.supersetRounds || 1))));
   const nextOrder = one('SELECT COALESCE(MAX(order_index), 0) + 1 AS next_order FROM custom_groups WHERE user_id = ? AND id <> ?', [userId, result.lastInsertRowid]).next_order;
   db.prepare('UPDATE custom_groups SET order_index = ? WHERE id = ? AND user_id = ?').run(nextOrder, result.lastInsertRowid, userId);
+  if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'groups', result.lastInsertRowid);
   res.status(201).json({ id: result.lastInsertRowid });
 });
 
@@ -1755,11 +1804,18 @@ app.get('/api/routines', (req, res) => {
 app.post('/api/routines', (req, res) => {
   const userId = getUserId(req);
   requireBody(['name'], req.body);
+  if (clientIdOf(req)) {
+    const existingId = clientRefs.lookup(userId, clientIdOf(req), 'routines');
+    if (existingId != null && one('SELECT id FROM routines WHERE id = ? AND user_id = ?', [existingId, userId])) {
+      return res.json(getRoutine(existingId, userId));
+    }
+  }
   const result = db.prepare('INSERT INTO routines (user_id, name, color_hex) VALUES (?, ?, ?)').run(userId, req.body.name.trim(), req.body.colorHex || '#c8ff2e');
   const nextOrder = one('SELECT COALESCE(MAX(order_index), 0) + 1 AS next_order FROM routines WHERE user_id = ? AND id <> ?', [userId, result.lastInsertRowid]).next_order;
   db.prepare('UPDATE routines SET order_index = ? WHERE id = ? AND user_id = ?').run(nextOrder, result.lastInsertRowid, userId);
   const addGroup = db.prepare('INSERT OR IGNORE INTO routine_groups (routine_id, group_id, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?)');
   (req.body.groupIds || []).forEach((groupId, index) => addGroup.run(result.lastInsertRowid, groupId, index + 1, 0, 1));
+  if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'routines', result.lastInsertRowid);
   res.status(201).json(getRoutine(result.lastInsertRowid, userId));
 });
 
@@ -1884,19 +1940,22 @@ app.post('/api/schedule-rules', (req, res) => {
   if (!one('SELECT id FROM routines WHERE id = ? AND user_id = ?', [Number(req.body.routineId), userId])) {
     return res.status(404).json({ error: 'Routine not found' });
   }
+  if (reuseByClientId(req, res, 'rules', 'routine_schedule_rules', userId)) return;
   if (mode === 'FIXED' && !(Number.isInteger(Number(req.body.dayOfWeek)) && Number(req.body.dayOfWeek) >= 0 && Number(req.body.dayOfWeek) <= 6)) {
     return res.status(400).json({ error: 'Invalid dayOfWeek' });
   }
 
+  let inserted;
   if (mode === 'ROLLING') {
     db.prepare('DELETE FROM routine_schedule_rules WHERE user_id = ? AND mode = ? AND order_index = ?').run(userId, mode, req.body.orderIndex);
-    db.prepare('INSERT INTO routine_schedule_rules (user_id, routine_id, mode, order_index) VALUES (?, ?, ?, ?)').run(userId, req.body.routineId, mode, req.body.orderIndex);
+    inserted = db.prepare('INSERT INTO routine_schedule_rules (user_id, routine_id, mode, order_index) VALUES (?, ?, ?, ?)').run(userId, req.body.routineId, mode, req.body.orderIndex);
   } else {
     db.prepare('DELETE FROM routine_schedule_rules WHERE user_id = ? AND mode = ? AND day_of_week = ?').run(userId, mode, req.body.dayOfWeek);
-    db.prepare('INSERT INTO routine_schedule_rules (user_id, routine_id, mode, day_of_week) VALUES (?, ?, ?, ?)').run(userId, req.body.routineId, mode, req.body.dayOfWeek);
+    inserted = db.prepare('INSERT INTO routine_schedule_rules (user_id, routine_id, mode, day_of_week) VALUES (?, ?, ?, ?)').run(userId, req.body.routineId, mode, req.body.dayOfWeek);
   }
+  if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'rules', inserted.lastInsertRowid);
 
-  res.status(201).json({ ok: true });
+  res.status(201).json({ ok: true, id: inserted.lastInsertRowid });
 });
 
 app.delete('/api/schedule-rules/:id', (req, res) => {
@@ -2003,6 +2062,7 @@ app.get('/api/history', (req, res) => {
 
 app.post('/api/sessions', (req, res) => {
   const userId = getUserId(req);
+  if (reuseByClientId(req, res, 'sessions', 'workout_sessions', userId)) return;
   cleanupStaleActiveSessions(userId);
   const settings = one('SELECT * FROM user_settings WHERE user_id = ?', [userId]);
   const scheduleMode = ['FREE', 'FIXED'].includes(req.body.scheduleMode) ? req.body.scheduleMode : (settings.schedule_mode === 'FIXED' ? 'FIXED' : 'FREE');
@@ -2032,6 +2092,8 @@ app.post('/api/sessions', (req, res) => {
         `, [userId, groupId])
       : null;
   if (existing) {
+    // Session đang chạy được dùng lại: clientId của lần tạo này cũng trỏ vào nó
+    if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'sessions', existing.id);
     res.json({ id: existing.id, reused: true });
     return;
   }
@@ -2039,6 +2101,7 @@ app.post('/api/sessions', (req, res) => {
     INSERT INTO workout_sessions (user_id, routine_id, group_id, schedule_mode)
     VALUES (?, ?, ?, ?)
   `).run(userId, routineId, groupId, scheduleMode);
+  if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'sessions', result.lastInsertRowid);
   res.status(201).json({ id: result.lastInsertRowid });
 });
 
@@ -2618,7 +2681,9 @@ app.get('/api/body-weight/recent', (req, res) => {
 app.post('/api/body-weight', (req, res) => {
   const userId = getUserId(req);
   requireBody(['weight', 'unit'], req.body);
+  if (reuseByClientId(req, res, 'bodyweight', 'body_weight_logs', userId)) return;
   const result = db.prepare('INSERT INTO body_weight_logs (user_id, weight, unit) VALUES (?, ?, ?)').run(userId, Number(req.body.weight), req.body.unit);
+  if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'bodyweight', result.lastInsertRowid);
   res.status(201).json({ id: result.lastInsertRowid });
 });
 

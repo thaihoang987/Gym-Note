@@ -10,7 +10,8 @@
     "build": "vite build",
     "start": "node server/index.js",
     "db:import": "node server/scripts/import-hasaneyldrm.js",
-    "translations:build": "node scripts/build-exercise-translations.mjs"
+    "translations:build": "node scripts/build-exercise-translations.mjs",
+    "test": "node --test test/server/*.test.mjs"
   },
   "dependencies": {
     "@dnd-kit/accessibility": "^3.1.1",

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-const dataDir = path.join(rootDir, 'data');
+export const dataDir = process.env.GYM_DATA_DIR ? path.resolve(process.env.GYM_DATA_DIR) : path.join(rootDir, 'data');
 export const uploadDir = path.join(dataDir, 'uploads');
 const translationsDir = path.join(dataDir, 'exercise-translations');
 const viTranslationsPath = path.join(translationsDir, 'vi.json');
@@ -382,6 +382,30 @@ export function migrate() {
   }
   // client_id do máy khách gửi khi đồng bộ offline: gửi lại cùng một set (mất phản hồi, retry) không tạo bản ghi trùng
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_client ON workout_logs(user_id, client_id) WHERE client_id IS NOT NULL');
+  // Offline/sync: phiên 1 thiết bị, idempotency theo opId, id do client sinh
+  if (!hasColumn('users', 'session_id')) {
+    db.exec('ALTER TABLE users ADD COLUMN session_id TEXT');
+  }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS applied_ops (
+      user_id INTEGER NOT NULL,
+      op_id TEXT NOT NULL,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      response TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (user_id, op_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_applied_ops_created ON applied_ops(created_at);
+    CREATE TABLE IF NOT EXISTS client_refs (
+      user_id INTEGER NOT NULL,
+      client_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      row_id INTEGER NOT NULL,
+      PRIMARY KEY (user_id, client_id)
+    );
+  `);
   if (!hasColumn('exercise_notes', 'weight_mode')) {
     db.exec("ALTER TABLE exercise_notes ADD COLUMN weight_mode TEXT NOT NULL DEFAULT 'KG'");
   }
