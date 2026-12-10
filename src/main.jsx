@@ -55,6 +55,7 @@ import { CanvasRenderer } from 'echarts/renderers';
 import '@ncdai/react-wheel-picker/style.css';
 import './styles.css';
 import { createT } from './i18n.js';
+import { dataStore, initDataStorage } from './data/dataStore.js';
 import { BODY_HIGHLIGHTER_PATHS } from './bodyHighlighterPaths.js';
 import { MUSCLE_DISPLAY_NAMES, MUSCLE_DISPLAY_NAMES_VI, addMuscleScore } from './muscleMapping.js';
 import {
@@ -125,7 +126,7 @@ function subscribeStore(userId, callback) {
 
 function readStore(userId) {
   try {
-    const raw = JSON.parse(localStorage.getItem(STORE_KEY(Number(userId))) || 'null');
+    const raw = JSON.parse(dataStore.getItem(STORE_KEY(Number(userId))) || 'null');
     if (!raw || raw.version !== STORE_VERSION) return createEmptyStore();
     return { ...createEmptyStore(), ...raw };
   } catch {
@@ -135,7 +136,7 @@ function readStore(userId) {
 
 function writeStore(userId, store) {
   try {
-    localStorage.setItem(STORE_KEY(Number(userId)), JSON.stringify(store));
+    dataStore.setItem(STORE_KEY(Number(userId)), JSON.stringify(store));
     notifyStoreListeners(Number(userId));
   } catch {}
 }
@@ -442,16 +443,21 @@ const OFFLINE_QUEUE_KEY = (userId) => `gymOfflineQueue:${userId}`;
 function getOfflineQueue(userId) {
   try {
     const key = OFFLINE_QUEUE_KEY(userId);
-    const raw = localStorage.getItem(key) || '[]';
+    const raw = dataStore.getItem(key) || '[]';
     const queue = JSON.parse(raw);
     const normalized = normalizeOfflineQueueEntries(Array.isArray(queue) ? queue : []);
-    if (JSON.stringify(normalized) !== JSON.stringify(queue)) localStorage.setItem(key, JSON.stringify(normalized));
+    if (JSON.stringify(normalized) !== JSON.stringify(queue)) dataStore.setItem(key, JSON.stringify(normalized));
     return normalized;
   } catch { return []; }
 }
 function saveOfflineQueue(userId, queue) {
-  localStorage.setItem(OFFLINE_QUEUE_KEY(userId), JSON.stringify(normalizeOfflineQueueEntries(queue || [])));
+  dataStore.setItem(OFFLINE_QUEUE_KEY(userId), JSON.stringify(normalizeOfflineQueueEntries(queue || [])));
 }
+function newOpId() {
+  try { if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID(); } catch {}
+  return `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function normalizeOfflineQueueEntries(queue) {
   const deletedSessionIds = new Set(queue.filter((entry) => entry.type === 'deleteSession').map((entry) => String(entry.sessionId)));
   const deletedExerciseIds = new Set(queue.filter((entry) => entry.type === 'deleteCustomExercise').map((entry) => String(entry.exerciseId)));
@@ -459,7 +465,7 @@ function normalizeOfflineQueueEntries(queue) {
   const deletedGroupIds = new Set(queue.filter((entry) => entry.type === 'deleteGroup').map((entry) => String(entry.groupId)));
   const localDeletedGroupIds = new Set([...deletedGroupIds].filter((groupId) => createdGroupIds.has(groupId) || groupId.startsWith('offline_')));
   const seen = new Set();
-  return queue.filter((entry) => {
+  return queue.map((entry) => (entry && entry.type && !entry.opId ? { ...entry, opId: newOpId() } : entry)).filter((entry) => {
     if (!entry?.type) return false;
     if (entry.sessionId !== undefined && deletedSessionIds.has(String(entry.sessionId)) && entry.type !== 'deleteSession') return false;
     if (entry.exerciseId !== undefined && deletedExerciseIds.has(String(entry.exerciseId)) && !['deleteCustomExercise', 'log'].includes(entry.type)) return false;
@@ -633,7 +639,7 @@ function addToOfflineQueue(userId, entry) {
     }
     q = q.filter((item) => !(item.type === 'logUpdate' && item.logId === entry.logId) && !(item.type === 'logDelete' && item.logId === entry.logId));
   }
-  q.push({ ...entry, tempId: Date.now() + Math.random(), queuedAt: new Date().toISOString(), syncStatus: 'pending' });
+  q.push({ ...entry, opId: newOpId(), tempId: Date.now() + Math.random(), queuedAt: new Date().toISOString(), syncStatus: 'pending' });
   saveOfflineQueue(userId, q);
   // KHÔNG clear cache khi vừa enqueue offline mutation — sẽ làm mất history offline.
   // Cache đã được optimistic update bởi caller (optimisticDeleteSession/optimisticCompleteSession).
@@ -700,30 +706,33 @@ async function flushOfflineQueueOnce(userId) {
     };
   };
   for (const entry of queue) {
+    // Mỗi lệnh gọi API của một thao tác có opId riêng (opId, opId-2, ...) để server replay an toàn
+    let opCalls = 0;
+    const fapi = (path, options) => api(path, { ...options, opId: opCalls++ === 0 ? entry.opId : `${entry.opId}-${opCalls}` });
     try {
       if (entry.type === 'deleteGroup') {
         const realGroupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
         if (!String(realGroupId).startsWith('offline_')) {
-          await api(`/api/groups/${realGroupId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
+          await fapi(`/api/groups/${realGroupId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
         }
       } else if (entry.type === 'createGroup') {
-        const created = await api('/api/groups', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, colorHex: entry.colorHex, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
+        const created = await fapi('/api/groups', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, colorHex: entry.colorHex, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
         groupIdMap.set(String(entry.groupId), created.id);
       } else if (entry.type === 'updateGroup') {
         const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
         if (!String(groupId).startsWith('offline_')) {
-          await api(`/api/groups/${groupId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
+          await fapi(`/api/groups/${groupId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, icon: entry.icon, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
         }
       } else if (entry.type === 'deleteCustomExercise') {
-        await api(`/api/exercises/${entry.exerciseId}/custom`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/exercises/${entry.exerciseId}/custom`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'reorderGroups') {
         const groupIds = (entry.groupIds || []).map((groupId) => groupIdMap.get(String(groupId)) || groupId).filter((groupId) => !String(groupId).startsWith('offline_'));
         if (groupIds.length) {
-          await api('/api/groups-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
+          await fapi('/api/groups-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
         }
       } else if (entry.type === 'reorderRoutines') {
         const routineIds = (entry.routineIds || []).map(mapRoutineId).filter((id) => !String(id).startsWith('offline_'));
-        if (routineIds.length) await api('/api/routines-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, routineIds }) });
+        if (routineIds.length) await fapi('/api/routines-order', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, routineIds }) });
       } else if (entry.type === 'routineOp') {
         const rid = mapRoutineId(entry.routineId);
         const gid = entry.groupId !== undefined ? mapGroupId(entry.groupId) : undefined;
@@ -735,61 +744,61 @@ async function flushOfflineQueueOnce(userId) {
         if (entry.op === 'create') {
           const groupIds = (entry.groupIds || []).map(mapGroupId);
           if (groupIds.some((id) => String(id).startsWith('offline_'))) throw new Error('Offline group has not synced yet');
-          const created = await api('/api/routines', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, colorHex: entry.colorHex, groupIds }) });
+          const created = await fapi('/api/routines', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name, colorHex: entry.colorHex, groupIds }) });
           routineIdMap.set(String(entry.routineId), created.id);
         } else if (entry.op === 'rename') {
-          await api(`/api/routines/${rid}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name }) });
+          await fapi(`/api/routines/${rid}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, name: entry.name }) });
         } else if (entry.op === 'delete') {
-          await api(`/api/routines/${rid}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
+          await fapi(`/api/routines/${rid}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
         } else if (entry.op === 'addGroup') {
-          await api(`/api/routines/${rid}/groups`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, groupId: Number(gid) }) });
+          await fapi(`/api/routines/${rid}/groups`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, groupId: Number(gid) }) });
         } else if (entry.op === 'removeGroup') {
-          await api(`/api/routines/${rid}/groups/${gid}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
+          await fapi(`/api/routines/${rid}/groups/${gid}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
         } else if (entry.op === 'groupUpdate') {
-          await api(`/api/routines/${rid}/groups/${gid}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
+          await fapi(`/api/routines/${rid}/groups/${gid}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, isSuperset: entry.isSuperset, supersetRounds: entry.supersetRounds }) });
         } else if (entry.op === 'reorderGroups') {
           const groupIds = (entry.groupIds || []).map(mapGroupId).filter((id) => !String(id).startsWith('offline_'));
-          if (groupIds.length) await api(`/api/routines/${rid}/groups-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
+          if (groupIds.length) await fapi(`/api/routines/${rid}/groups-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, groupIds }) });
         }
       } else if (entry.type === 'bodyWeightOp') {
         if (entry.op === 'add') {
-          await api('/api/body-weight', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, weight: entry.weight, unit: entry.unit }) });
+          await fapi('/api/body-weight', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, weight: entry.weight, unit: entry.unit }) });
         } else if (entry.op === 'update') {
-          await api(`/api/body-weight/${entry.id}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ weight: entry.weight, unit: entry.unit }) });
+          await fapi(`/api/body-weight/${entry.id}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ weight: entry.weight, unit: entry.unit }) });
         } else if (entry.op === 'delete') {
-          await api(`/api/body-weight/${entry.id}`, { method: 'DELETE', offlineQueue: false });
+          await fapi(`/api/body-weight/${entry.id}`, { method: 'DELETE', offlineQueue: false });
         }
       } else if (entry.type === 'exerciseNote') {
-        await api(`/api/exercises/${entry.exerciseId}/note`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, note: entry.note }) });
+        await fapi(`/api/exercises/${entry.exerciseId}/note`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, note: entry.note }) });
       } else if (entry.type === 'addGroupExercise') {
         const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
         if (String(entry.groupId).startsWith('offline_') && !groupIdMap.has(String(entry.groupId))) throw new Error('Offline group has not synced yet');
-        await api(`/api/groups/${groupId}/exercises`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, exerciseId: entry.exerciseId }) });
+        await fapi(`/api/groups/${groupId}/exercises`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, exerciseId: entry.exerciseId }) });
       } else if (entry.type === 'removeGroupExercise') {
         const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
         if (String(entry.groupId).startsWith('offline_') && !groupIdMap.has(String(entry.groupId))) continue;
-        await api(`/api/groups/${groupId}/exercises/${entry.exerciseId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
+        await fapi(`/api/groups/${groupId}/exercises/${entry.exerciseId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
       } else if (entry.type === 'reorderGroupExercises') {
         const groupId = groupIdMap.get(String(entry.groupId)) || entry.groupId;
         if (String(entry.groupId).startsWith('offline_') && !groupIdMap.has(String(entry.groupId))) throw new Error('Offline group has not synced yet');
-        await api(`/api/groups/${groupId}/exercises-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, exerciseIds: entry.exerciseIds }) });
+        await fapi(`/api/groups/${groupId}/exercises-order`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, exerciseIds: entry.exerciseIds }) });
       } else if (entry.type === 'assignScheduleRule') {
         if (String(mapRoutineId(entry.routineId)).startsWith('offline_')) throw new Error('Offline routine has not synced yet');
-        await api('/api/schedule-rules', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, routineId: mapRoutineId(entry.routineId), mode: entry.mode, dayOfWeek: entry.dayOfWeek, orderIndex: entry.orderIndex }) });
+        await fapi('/api/schedule-rules', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, routineId: mapRoutineId(entry.routineId), mode: entry.mode, dayOfWeek: entry.dayOfWeek, orderIndex: entry.orderIndex }) });
       } else if (entry.type === 'deleteScheduleRule') {
         if (!String(entry.ruleId).startsWith('offline_')) {
-          await api(`/api/schedule-rules/${entry.ruleId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
+          await fapi(`/api/schedule-rules/${entry.ruleId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
         }
       } else if (entry.type === 'manualSetUpdate') {
-        await api(`/api/exercises/${entry.exerciseId}/manual-set`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, setIndex: entry.setIndex, ...(entry.patch || {}) }) });
+        await fapi(`/api/exercises/${entry.exerciseId}/manual-set`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, setIndex: entry.setIndex, ...(entry.patch || {}) }) });
       } else if (entry.type === 'exercisePreferenceUpdate') {
-        await api(`/api/exercises/${entry.exerciseId}/preferences`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
+        await fapi(`/api/exercises/${entry.exerciseId}/preferences`, { method: 'PUT', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
       } else if (entry.type === 'settingsUpdate') {
-        await api('/api/settings', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.body || {}) }) });
+        await fapi('/api/settings', { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.body || {}) }) });
       } else if (entry.type === 'resetWeekly') {
-        await api(`/api/weekly/reset?userId=${userId}`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/weekly/reset?userId=${userId}`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'createSession') {
-        const created = await api('/api/sessions', {
+        const created = await fapi('/api/sessions', {
           method: 'POST',
           offlineQueue: false,
           body: JSON.stringify({ userId, routineId: entry.routineId ? mapRoutineId(entry.routineId) : entry.routineId, groupId: entry.groupId ? mapGroupId(entry.groupId) : entry.groupId, scheduleMode: entry.scheduleMode || 'FREE' })
@@ -798,21 +807,21 @@ async function flushOfflineQueueOnce(userId) {
       } else if (entry.type === 'log') {
         const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
         if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) throw new Error('Offline session has not synced yet');
-        await api(`/api/sessions/${sessionId}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
+        await fapi(`/api/sessions/${sessionId}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
       } else if (entry.type === 'logUpdate') {
         // logId is always a real, already-synced id here — edits made before a set finished
         // syncing are folded into its 'log' entry instead (see addToOfflineQueue).
-        await api(`/api/logs/${entry.logId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
+        await fapi(`/api/logs/${entry.logId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
       } else if (entry.type === 'logDelete') {
-        await api(`/api/logs/${entry.logId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
+        await fapi(`/api/logs/${entry.logId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
       } else if (entry.type === 'complete') {
         const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
         if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) throw new Error('Offline session has not synced yet');
-        await api(`/api/sessions/${sessionId}/complete`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/sessions/${sessionId}/complete`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'deleteSession') {
         const sessionId = sessionIdMap.get(Number(entry.sessionId)) || entry.sessionId;
         if (localSessionIds.has(Number(entry.sessionId)) && !sessionIdMap.has(Number(entry.sessionId))) continue;
-        await api(`/api/sessions/${sessionId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/sessions/${sessionId}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       }
     } catch (error) {
       if (isStaleOfflineQueueError(error)) { droppedCount += 1; continue; }
@@ -908,20 +917,20 @@ function pendingOfflineState(userId) {
 }
 
 function readApiCache(path) {
-  try { return JSON.parse(localStorage.getItem(API_CACHE_PREFIX + path) || 'null'); } catch { return null; }
+  try { return JSON.parse(dataStore.getItem(API_CACHE_PREFIX + path) || 'null'); } catch { return null; }
 }
 
 function cacheExercisePreferenceMutation(userId, exerciseId, patch = {}) {
-  if (!userId || !exerciseId || typeof localStorage === 'undefined') return;
+  if (!userId || !exerciseId || typeof dataStore === 'undefined') return;
   const exerciseKey = String(exerciseId);
-  for (let i = 0; i < localStorage.length; i += 1) {
-    const key = localStorage.key(i);
+  for (let i = 0; i < dataStore.length; i += 1) {
+    const key = dataStore.key(i);
     if (!key?.startsWith(API_CACHE_PREFIX)) continue;
     const path = key.slice(API_CACHE_PREFIX.length);
     const match = path.match(/\/api\/sessions\/(\d+)\/exercises\/([^/?]+)\/sets/);
     if (!match || String(decodeURIComponent(match[2])) !== exerciseKey || Number(userIdFromApiPath(path)) !== Number(userId)) continue;
     try {
-      const cached = JSON.parse(localStorage.getItem(key) || 'null');
+      const cached = JSON.parse(dataStore.getItem(key) || 'null');
       if (!cached) continue;
       const next = {
         ...cached,
@@ -938,7 +947,7 @@ function cacheExercisePreferenceMutation(userId, exerciseId, patch = {}) {
         defaultDurationUnit: patch.defaultDurationUnit ?? cached.defaultDurationUnit,
         defaultDistanceUnit: patch.defaultDistanceUnit ?? cached.defaultDistanceUnit
       };
-      localStorage.setItem(key, JSON.stringify(next));
+      dataStore.setItem(key, JSON.stringify(next));
       routeGetResponseToStore(path, next);
     } catch {}
   }
@@ -993,12 +1002,12 @@ function cacheSettingsMutation(userId, body = {}) {
   const boot = readBootCache(userId);
   if (boot) {
     const nextBoot = { ...boot, settings: { ...(boot.settings || {}), ...fields } };
-    try { localStorage.setItem(bootKey, JSON.stringify(nextBoot)); } catch {}
+    try { dataStore.setItem(bootKey, JSON.stringify(nextBoot)); } catch {}
   }
   const apiKey = API_CACHE_PREFIX + `/api/bootstrap?userId=${userId}`;
   try {
-    const cached = JSON.parse(localStorage.getItem(apiKey) || 'null');
-    if (cached) localStorage.setItem(apiKey, JSON.stringify({ ...cached, settings: { ...(cached.settings || {}), ...fields } }));
+    const cached = JSON.parse(dataStore.getItem(apiKey) || 'null');
+    if (cached) dataStore.setItem(apiKey, JSON.stringify({ ...cached, settings: { ...(cached.settings || {}), ...fields } }));
   } catch {}
 }
 
@@ -1011,11 +1020,11 @@ function cachedRoutines(userId) {
 }
 
 function writeGroupsCache(userId, groups) {
-  try { localStorage.setItem(API_CACHE_PREFIX + `/api/groups?userId=${userId}`, JSON.stringify(groups)); } catch {}
+  try { dataStore.setItem(API_CACHE_PREFIX + `/api/groups?userId=${userId}`, JSON.stringify(groups)); } catch {}
 }
 
 function writeRoutinesCache(userId, payload) {
-  try { localStorage.setItem(API_CACHE_PREFIX + `/api/routines?userId=${userId}`, JSON.stringify(payload)); } catch {}
+  try { dataStore.setItem(API_CACHE_PREFIX + `/api/routines?userId=${userId}`, JSON.stringify(payload)); } catch {}
 }
 
 function offlineSessionPayload(userId, createEntry, pendingLogs = []) {
@@ -1992,15 +2001,14 @@ function bustCacheIfNeeded() {
         .catch(() => {});
     }
     // Xoá tất cả API cache cũ để force fresh fetch
-    for (const key of Object.keys(localStorage)) {
+    for (const key of dataStore.keys()) {
       if (key.startsWith(API_CACHE_PREFIX) || key.startsWith('gymStore:')) {
-        localStorage.removeItem(key);
+        dataStore.removeItem(key);
       }
     }
     localStorage.setItem(CACHE_BUST_KEY, CURRENT_CACHE_VERSION);
   } catch {}
 }
-bustCacheIfNeeded();
 const API_CACHE_GET_PATTERNS = ['/api/bootstrap', '/api/groups', '/api/routines', '/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/exercises', '/api/body-weight', '/api/analytics'];
 const WORKOUT_CACHE_PATTERNS = ['/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/analytics'];
 
@@ -2013,12 +2021,12 @@ function clearBodyWeightCaches() {
 }
 
 function clearWorkoutApiCaches(userId) {
-  for (const key of Object.keys(localStorage)) {
+  for (const key of dataStore.keys()) {
     if (!key.startsWith(API_CACHE_PREFIX)) continue;
     const path = key.slice(API_CACHE_PREFIX.length);
     if (!WORKOUT_CACHE_PATTERNS.some((pattern) => path.includes(pattern))) continue;
     if (path.includes('userId=') && !path.includes(`userId=${userId}`)) continue;
-    localStorage.removeItem(key);
+    dataStore.removeItem(key);
   }
   if ('caches' in window) {
     caches.open('api-cache').then((cache) => {
@@ -2035,11 +2043,11 @@ function clearWorkoutApiCaches(userId) {
 }
 
 function readBootCache(userId) {
-  try { return JSON.parse(localStorage.getItem(BOOT_CACHE_KEY(userId)) || 'null'); } catch { return null; }
+  try { return JSON.parse(dataStore.getItem(BOOT_CACHE_KEY(userId)) || 'null'); } catch { return null; }
 }
 
 function readDashboardSnapshot(userId) {
-  try { return JSON.parse(localStorage.getItem(DASHBOARD_SNAPSHOT_KEY(userId)) || 'null'); } catch { return null; }
+  try { return JSON.parse(dataStore.getItem(DASHBOARD_SNAPSHOT_KEY(userId)) || 'null'); } catch { return null; }
 }
 
 function readDashboardCache(userId) {
@@ -2050,8 +2058,8 @@ function writeDashboardCache(userId, dashboard) {
   if (!dashboard) return;
   const dashKey = `/api/dashboard?userId=${userId}`;
   try {
-    localStorage.setItem(API_CACHE_PREFIX + dashKey, JSON.stringify(dashboard));
-    localStorage.setItem(DASHBOARD_SNAPSHOT_KEY(userId), JSON.stringify(dashboard));
+    dataStore.setItem(API_CACHE_PREFIX + dashKey, JSON.stringify(dashboard));
+    dataStore.setItem(DASHBOARD_SNAPSHOT_KEY(userId), JSON.stringify(dashboard));
   } catch {}
   routeGetResponseToStore(dashKey, dashboard);
 }
@@ -2330,15 +2338,15 @@ function cacheDeleteCustomExercise(userId, exerciseId) {
     exercises: (routine.exercises || []).filter((exercise) => String(exercise.id) !== exerciseKey)
   }));
   writeRoutinesCache(userId, routinePayload);
-  for (const key of Object.keys(localStorage)) {
+  for (const key of dataStore.keys()) {
     if (!key.startsWith(API_CACHE_PREFIX)) continue;
     const path = key.slice(API_CACHE_PREFIX.length);
     if (!path.startsWith('/api/exercises')) continue;
     if (path.includes('userId=') && !path.includes(`userId=${userId}`)) continue;
     try {
-      const cached = JSON.parse(localStorage.getItem(key) || 'null');
+      const cached = JSON.parse(dataStore.getItem(key) || 'null');
       if (Array.isArray(cached)) {
-        localStorage.setItem(key, JSON.stringify(cached.filter((exercise) => String(exercise.id) !== exerciseKey)));
+        dataStore.setItem(key, JSON.stringify(cached.filter((exercise) => String(exercise.id) !== exerciseKey)));
       }
     } catch {}
   }
@@ -2403,12 +2411,12 @@ function collectCachedExercises(userId) {
     if (value.group) visit(value.group);
   };
 
-  for (const key of Object.keys(localStorage)) {
+  for (const key of dataStore.keys()) {
     if (!key.startsWith(API_CACHE_PREFIX)) continue;
     const path = key.slice(API_CACHE_PREFIX.length);
     if (path.includes('userId=') && !path.includes(`userId=${userId}`)) continue;
     if (!['/api/exercises', '/api/groups', '/api/routines', '/api/sessions/active', '/api/sessions/'].some((pattern) => path.includes(pattern))) continue;
-    try { visit(JSON.parse(localStorage.getItem(key) || 'null')); } catch {}
+    try { visit(JSON.parse(dataStore.getItem(key) || 'null')); } catch {}
   }
   return [...byId.values()].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 }
@@ -2466,7 +2474,7 @@ function routeGetResponseToStore(path, data) {
       }
     } else if (path.startsWith('/api/dashboard')) {
       if (data) {
-        try { localStorage.setItem(DASHBOARD_SNAPSHOT_KEY(userId), JSON.stringify(data)); } catch {}
+        try { dataStore.setItem(DASHBOARD_SNAPSHOT_KEY(userId), JSON.stringify(data)); } catch {}
         setScalarField(userId, 'dashboard', data);
       }
     } else if (path.startsWith('/api/sessions/active')) {
@@ -2544,7 +2552,7 @@ function formatRestTime(seconds) {
 async function api(path, options = {}) {
   const isGet = !options.method || options.method === 'GET';
   const method = (options.method || 'GET').toUpperCase();
-  const { offlineQueue = true, timeoutMs = 8000, forceOffline = false, ...fetchOptions } = options;
+  const { offlineQueue = true, timeoutMs = 8000, forceOffline = false, opId = null, ...fetchOptions } = options;
   const browserOffline = forceOffline || (typeof navigator !== 'undefined' && navigator.onLine === false);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -2553,7 +2561,7 @@ async function api(path, options = {}) {
       throw new Error('Offline');
     }
     const response = await fetch(path, {
-      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(fetchOptions.headers || {}) },
+      headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(opId && !isGet ? { 'X-Op-Id': String(opId) } : {}), ...(fetchOptions.headers || {}) },
       signal: controller.signal,
       ...fetchOptions
     });
@@ -2571,9 +2579,9 @@ async function api(path, options = {}) {
     }
     const data = await response.json();
     const dataWithOffline = isGet ? applyOfflineQueueToCachedApi(path, data) : data;
-    // Cache GET responses vào localStorage (legacy) + gymStore (new)
+    // Cache GET responses vào dataStore (legacy) + gymStore (new)
     if (isGet && shouldCacheApi(path)) {
-      try { localStorage.setItem(API_CACHE_PREFIX + path, JSON.stringify(dataWithOffline)); } catch {}
+      try { dataStore.setItem(API_CACHE_PREFIX + path, JSON.stringify(dataWithOffline)); } catch {}
       routeGetResponseToStore(path, dataWithOffline);
     }
     if (!isGet) {
@@ -2679,7 +2687,7 @@ async function api(path, options = {}) {
         const cached = readApiCache(dashKey);
         if (cached?.suggestion?.weekly) {
           cached.suggestion.weekly = cached.suggestion.weekly.map((r) => ({ ...r, completedCount: 0 }));
-          localStorage.setItem(API_CACHE_PREFIX + dashKey, JSON.stringify(cached));
+          dataStore.setItem(API_CACHE_PREFIX + dashKey, JSON.stringify(cached));
           routeGetResponseToStore(dashKey, cached);
         }
       } catch {}
@@ -2980,7 +2988,7 @@ async function api(path, options = {}) {
     // Khi mất mạng hoặc server tạm không tới được, trả về cache cho GET requests.
     // Cache được phủ thêm offline queue để set vừa tập vẫn hiện sau khi đổi trang/mở lại app.
     if (isGet && shouldCacheApi(path)) {
-      const cached = localStorage.getItem(API_CACHE_PREFIX + path);
+      const cached = dataStore.getItem(API_CACHE_PREFIX + path);
       if (!cached && path.includes('/api/dashboard')) return applyOfflineQueueToCachedApi(path, offlineDashboardData(userIdFromApiPath(path)));
       if (!cached && path.includes('/api/exercises/meta')) return offlineExerciseMeta(userIdFromApiPath(path));
       if (!cached && path.includes('/api/exercises')) return offlineExercisesForPath(path);
@@ -3143,19 +3151,19 @@ function migrateLegacyCacheToStore(userId) {
   const store = readStore(userId);
   if (store.lastFullSync) return; // đã migrate
   try {
-    const groupsCache = localStorage.getItem(API_CACHE_PREFIX + `/api/groups?userId=${userId}`);
+    const groupsCache = dataStore.getItem(API_CACHE_PREFIX + `/api/groups?userId=${userId}`);
     if (groupsCache) replaceCollection(userId, 'groups', JSON.parse(groupsCache));
-    const routinesCache = localStorage.getItem(API_CACHE_PREFIX + `/api/routines?userId=${userId}`);
+    const routinesCache = dataStore.getItem(API_CACHE_PREFIX + `/api/routines?userId=${userId}`);
     if (routinesCache) {
       const parsed = JSON.parse(routinesCache);
       if (Array.isArray(parsed?.routines)) replaceCollection(userId, 'routines', parsed.routines);
       if (Array.isArray(parsed?.rules)) replaceCollection(userId, 'scheduleRules', parsed.rules);
     }
-    const dashboardCache = localStorage.getItem(API_CACHE_PREFIX + `/api/dashboard?userId=${userId}`);
+    const dashboardCache = dataStore.getItem(API_CACHE_PREFIX + `/api/dashboard?userId=${userId}`);
     if (dashboardCache) setScalarField(userId, 'dashboard', JSON.parse(dashboardCache));
-    const activeCache = localStorage.getItem(API_CACHE_PREFIX + `/api/sessions/active?userId=${userId}`);
+    const activeCache = dataStore.getItem(API_CACHE_PREFIX + `/api/sessions/active?userId=${userId}`);
     if (activeCache) setScalarField(userId, 'activeSessions', JSON.parse(activeCache));
-    const bootCache = localStorage.getItem(BOOT_CACHE_KEY(userId));
+    const bootCache = dataStore.getItem(BOOT_CACHE_KEY(userId));
     if (bootCache) {
       const parsed = JSON.parse(bootCache);
       setScalarField(userId, 'bootstrap', parsed);
@@ -3303,7 +3311,7 @@ function App() {
         userStorage.setItem('familyGymUser', JSON.stringify(nextUser));
         if (data.settings?.locale) localStorage.setItem('familyGymLocale', data.settings.locale);
         if (JSON.stringify(nextUser) !== JSON.stringify(user)) setUser(nextUser);
-        localStorage.setItem(BOOT_CACHE_KEY(user.id), JSON.stringify(data));
+        dataStore.setItem(BOOT_CACHE_KEY(user.id), JSON.stringify(data));
       })
       .catch((error) => {
         const authFailed = error?.status === 401 || error?.status === 403;
@@ -5220,15 +5228,15 @@ async function fetchHistoryDetail(userId, sessionId) {
   try {
     const data = await api(path);
     try {
-      localStorage.setItem(HISTORY_DETAIL_KEY(userId, sessionId), JSON.stringify(data));
+      dataStore.setItem(HISTORY_DETAIL_KEY(userId, sessionId), JSON.stringify(data));
       const prefix = `gymHistoryDetail:${userId}:`;
-      const keys = Object.keys(localStorage).filter((key) => key.startsWith(prefix));
-      if (keys.length > 40) keys.sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length))).slice(0, keys.length - 40).forEach((key) => localStorage.removeItem(key));
+      const keys = dataStore.keys().filter((key) => key.startsWith(prefix));
+      if (keys.length > 40) keys.sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length))).slice(0, keys.length - 40).forEach((key) => dataStore.removeItem(key));
     } catch {}
     return data;
   } catch (error) {
     try {
-      const cached = JSON.parse(localStorage.getItem(HISTORY_DETAIL_KEY(userId, sessionId)) || 'null');
+      const cached = JSON.parse(dataStore.getItem(HISTORY_DETAIL_KEY(userId, sessionId)) || 'null');
       if (cached) return cached;
     } catch {}
     throw error;
@@ -5278,7 +5286,7 @@ function HistoryList({ userId, history, onDeleted, settings }) {
     (async () => {
       for (const row of history.slice(0, 8)) {
         if (cancelled) return;
-        if (typeof row.id !== 'number' || localStorage.getItem(HISTORY_DETAIL_KEY(userId, row.id))) continue;
+        if (typeof row.id !== 'number' || dataStore.getItem(HISTORY_DETAIL_KEY(userId, row.id))) continue;
         try { await fetchHistoryDetail(userId, row.id); } catch { return; }
       }
     })();
@@ -10713,13 +10721,14 @@ function Chip({ active, children, onClick }) {
   return <button onClick={onClick} className={`chip ${active ? 'active' : ''}`}>{children}</button>;
 }
 
-createRoot(document.getElementById('root')).render(
+// Nạp dữ liệu từ IndexedDB vào bộ nhớ trước khi render (API dataStore là đồng bộ)
+initDataStorage().catch(() => {}).finally(() => {
+  bustCacheIfNeeded();
+  createRoot(document.getElementById('root')).render(
   <ServerStatusProvider>
     <DialogProvider>
       <App />
     </DialogProvider>
   </ServerStatusProvider>
 );
-
-
-
+});
