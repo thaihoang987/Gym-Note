@@ -1278,7 +1278,7 @@ function applyOfflineQueueToCachedApi(path, data) {
   const userId = userIdFromApiPath(path);
   if (path.includes('/api/groups')) return applyOfflineGroupMutations(userId, Array.isArray(data) ? data : []);
   if (path.includes('/api/routines')) return applyOfflineScheduleMutations(userId, data || { routines: [], rules: [] });
-  const { logs: pendingLogs, createdSessions, deletedSessionIds, completedSessionIds, manualSetUpdates, preferenceUpdates, bodyWeightOps, exerciseNotes } = pendingOfflineState(userId);
+  const { queue, logs: pendingLogs, createdSessions, deletedSessionIds, completedSessionIds, manualSetUpdates, preferenceUpdates, bodyWeightOps, exerciseNotes } = pendingOfflineState(userId);
   if (path.includes('/api/body-weight') && bodyWeightOps.length && Array.isArray(data)) {
     let rows = [...data];
     for (const op of bodyWeightOps) {
@@ -1402,7 +1402,8 @@ function applyOfflineQueueToCachedApi(path, data) {
       byExercise.set(entry.exerciseId, row);
     }
     const recentHistory = (baseData.recentHistory || []).filter((row) => !deletedSessionIds.has(Number(row.id)));
-    return { ...baseData, recentHistory, todaySummary: [...byExercise.values()] };
+    const projected = { ...baseData, recentHistory, todaySummary: [...byExercise.values()] };
+    return applyPendingCompletedSessions(userId, projected, queue.filter((entry) => entry.type === 'complete'), deletedSessionIds);
   }
 
   return baseData;
@@ -2064,10 +2065,22 @@ function writeDashboardCache(userId, dashboard) {
   routeGetResponseToStore(dashKey, dashboard);
 }
 
+// completed_at/started_at are UTC ('YYYY-MM-DD HH:MM:SS' from the server, ISO with Z from optimistic
+// rows) while the week window is local dates: compare on the LOCAL calendar day, otherwise a workout done
+// early in the morning (UTC+7) lands on the previous day and drops out of the current week.
+function historyRowLocalDay(row) {
+  const raw = String(row?.completed_at || row?.started_at || '');
+  if (!raw) return '';
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(raw) ? `${raw.replace(' ', 'T')}Z` : raw;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return raw.slice(0, 10);
+  return localIsoDate(date);
+}
+
 function historyRowInWeek(row, routine) {
   const weekStart = String(routine?.weekStartIso || '').slice(0, 10);
   if (!weekStart) return true;
-  const day = String(row?.completed_at || row?.started_at || '').slice(0, 10);
+  const day = historyRowLocalDay(row);
   const weekEnd = String(routine?.weekEndIso || '').slice(0, 10);
   return day && day >= weekStart && (!weekEnd || day < weekEnd);
 }
@@ -2087,7 +2100,7 @@ function recalcWeeklyStatsFromHistory(dashboard, settings = {}) {
   if (!dashboard) return dashboard;
   const week = weeklyWindowFromSettings(settings);
   const rows = (dashboard.recentHistory || []).filter((row) => {
-    const day = String(row.completed_at || row.started_at || '').slice(0, 10);
+    const day = historyRowLocalDay(row);
     return day >= week.weekStartIso && day < week.weekEndIso;
   });
   const byActivityMap = new Map();
@@ -2226,20 +2239,8 @@ function cacheGroupMutations(userId) {
 }
 
 // Khi end workout offline: ghi vào dashboard cache để recentHistory + weekly count hiển thị ngay
-function optimisticCompleteSession(userId, sessionId, sessionData) {
+function buildOptimisticCompleteRow(userId, sessionId, sessionData) {
   try {
-    const cached = readDashboardCache(userId) || {
-      suggestion: offlineSuggestion(userId),
-      activityCalendar: [],
-      recentHistory: [],
-      todaySummary: []
-    };
-    if (!cached.suggestion?.weekly?.length) {
-      cached.suggestion = {
-        ...(cached.suggestion || {}),
-        ...offlineSuggestion(userId)
-      };
-    }
     const routineId = sessionData?.routine?.id || sessionData?.session?.routine_id || null;
     const groupId = sessionData?.group?.id || sessionData?.session?.group_id || null;
     const startedAt = sessionData?.session?.started_at || new Date().toISOString();
@@ -2284,6 +2285,45 @@ function optimisticCompleteSession(userId, sessionId, sessionData) {
       imageUrl: repGifUrl,
       offline: true
     };
+    return newRow;
+  } catch { return null; }
+}
+
+// Dashboard (recentHistory + weekly counts + heatmap) with workouts that were completed while offline
+// but not yet flushed. The row travels inside the queued 'complete' entry (summaryRow), so it can be
+// re-applied on every read — a later GET that replaces the cache with the raw server snapshot
+// (e.g. on reconnect, before the outbox has flushed) no longer makes the finished workout vanish.
+function applyPendingCompletedSessions(userId, dashboard, completeEntries, deletedSessionIds) {
+  const rows = (completeEntries || [])
+    .filter((entry) => entry.summaryRow && !deletedSessionIds.has(Number(entry.sessionId)))
+    .map((entry) => ({ ...entry.summaryRow, syncStatus: 'pending' }));
+  if (!rows.length || !dashboard) return dashboard;
+  const history = Array.isArray(dashboard.recentHistory) ? dashboard.recentHistory : [];
+  const known = new Set(history.map((row) => String(row.id)));
+  const missing = rows.filter((row) => !known.has(String(row.id)));
+  if (!missing.length) return dashboard;
+  const withHistory = { ...dashboard, recentHistory: [...missing, ...history].slice(0, 50) };
+  try {
+    return recalcWeeklyStatsFromHistory(recalcWeeklyFromHistory(withHistory), readBootCache(userId)?.settings || {});
+  } catch { return withHistory; }
+}
+
+function optimisticCompleteSession(userId, sessionId, sessionData, prebuiltRow = null) {
+  try {
+    const cached = readDashboardCache(userId) || {
+      suggestion: offlineSuggestion(userId),
+      activityCalendar: [],
+      recentHistory: [],
+      todaySummary: []
+    };
+    if (!cached.suggestion?.weekly?.length) {
+      cached.suggestion = {
+        ...(cached.suggestion || {}),
+        ...offlineSuggestion(userId)
+      };
+    }
+    const newRow = prebuiltRow || buildOptimisticCompleteRow(userId, sessionId, sessionData);
+    if (!newRow) return;
     cached.recentHistory = [newRow, ...(cached.recentHistory || []).filter((r) => r.id !== sessionId)];
     if (cached.recentHistory.length > 50) cached.recentHistory = cached.recentHistory.slice(0, 50);
     writeDashboardCache(userId, recalcWeeklyStatsFromHistory(recalcWeeklyFromHistory(cached), readBootCache(userId)?.settings || {}));
@@ -8072,8 +8112,9 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     }
     // Offline: queue complete action + optimistic update dashboard cache
     if (!isOnline) {
-      addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId });
-      optimisticCompleteSession(userId, workout.sessionId, data);
+      const summaryRow = buildOptimisticCompleteRow(userId, workout.sessionId, data);
+      addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId, summaryRow });
+      optimisticCompleteSession(userId, workout.sessionId, data, summaryRow);
       localStorage.removeItem(`familyGymWorkout:${userId}`);
       onClose();
       return;
@@ -8085,7 +8126,9 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       result = await api(`/api/sessions/${workout.sessionId}/complete`, { method: 'POST', body: JSON.stringify({ userId }) });
     } catch (error) {
       if (error?.code !== 'SESSION_REPLACED' && await checkServerAvailable(1000)) throw error;
-      addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId });
+      const summaryRow = buildOptimisticCompleteRow(userId, workout.sessionId, data);
+      addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId, summaryRow });
+      optimisticCompleteSession(userId, workout.sessionId, data, summaryRow);
     }
     localStorage.removeItem(`familyGymWorkout:${userId}`);
     if (result?.discarded) {

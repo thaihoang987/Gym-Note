@@ -53,6 +53,13 @@ test('a whole workout done offline survives a reload and syncs once, without dup
   await page.getByRole('button', { name: /^(OK|Confirm|Yes|Continue)$/ }).first().click().catch(() => {});
   await page.waitForTimeout(800);
 
+  // The finished workout travels with the queued 'complete' entry so the dashboard keeps showing it
+  // (history, weekly counts, heatmap) even if its cache gets replaced by a server snapshot before sync.
+  q = await queue(page);
+  const completeEntry = q.find((e) => e.type === 'complete');
+  assert.ok(completeEntry?.summaryRow?.id, 'complete entry carries the optimistic summary row');
+  assert.equal(completeEntry.summaryRow.status, 'COMPLETED');
+
   await context.setOffline(false);
   await until(async () => (await queue(page)).length === 0, { timeout: 60000, message: 'outbox to drain' });
 
