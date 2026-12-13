@@ -2004,11 +2004,9 @@ function bustCacheIfNeeded() {
         .then((registrations) => Promise.all(registrations.map((registration) => registration.update())))
         .catch(() => {});
     }
-    if (window.caches?.keys) {
-      window.caches.keys()
-        .then((keys) => Promise.all(keys.filter((key) => key.startsWith('workbox-') || key.startsWith('precache-')).map((key) => window.caches.delete(key))))
-        .catch(() => {});
-    }
+    // Không xoá cache workbox/precache: service worker đang dùng nó để trả index.html
+    // cho navigation; xoá sẽ gây "FetchEvent.respondWith received an error: Load failed".
+    // cleanupOutdatedCaches trong workbox đã tự dọn cache cũ khi SW cập nhật.
     // Xoá tất cả API cache cũ để force fresh fetch
     for (const key of dataStore.keys()) {
       if (key.startsWith(API_CACHE_PREFIX) || key.startsWith('gymStore:')) {
