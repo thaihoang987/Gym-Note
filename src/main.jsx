@@ -68,6 +68,7 @@ import {
   templatePrimaryChain,
   TEMPLATE_DEFS as LOG_TEMPLATE_DEFS
 } from '../shared/logTemplates.js';
+import { applyLoadDelta, isAssistedExercise, nextLoadPlan } from '../shared/progress.js';
 import { BODY_COMPOSITION_METRIC_DEFS, BODY_TYPE_ZONES, gradeColorTier, GRADE_TIER_COLORS } from '../shared/bodyCompositionMetrics.js';
 import { DEFAULT_METRIC_BOUNDARIES, metricAnalysis, metricDescription } from '../shared/bodyCompositionCopy.js';
 
@@ -492,6 +493,8 @@ function normalizeOfflineQueueEntries(queue) {
     return true;
   });
 }
+// Dữ liệu tập của người dùng: server từ chối thì giữ lại ở Trung tâm đồng bộ (thử lại/xuất/bỏ), không tự bỏ
+const isTrainingDataEntry = (entry) => ['createSession', 'log', 'logUpdate'].includes(entry.type) || (entry.type === 'bodyWeightOp' && entry.op === 'add');
 function isStaleOfflineQueueError(error) {
   const status = Number(error?.status || 0);
   if ([400, 404, 409, 422].includes(status)) return true;
@@ -523,6 +526,7 @@ function addToOfflineQueue(userId, entry) {
     const existing = q.find((item) => item.type === 'createSession'
       && item.routineId === entry.routineId
       && item.groupId === entry.groupId
+      && !q.some((other) => other.type === 'complete' && Number(other.sessionId) === Number(item.sessionId))
       && !q.some((other) => other.type === 'deleteSession' && Number(other.sessionId) === Number(item.sessionId)));
     if (existing) return existing.sessionId;
   }
@@ -722,9 +726,15 @@ function entryCreates(entry) {
   return null;
 }
 
+// Buổi tập tạo khi offline đã có id thật: đổi id trong hàng đợi và báo cho màn hình đang tập (event), nếu không
+// các lệnh gửi tiếp vẫn dùng id tạm mà server không biết.
+const syncedSessionIds = new Map();
+const realSessionId = (id) => syncedSessionIds.get(Number(id)) ?? id;
+
 async function flushOfflineQueueOnce(userId) {
   const queue = getOfflineQueue(userId);
   if (!queue.length) return 0;
+  const newlySynced = [];
   const failed = [];
   const failedOriginalKeys = [];
   let droppedCount = 0;
@@ -777,7 +787,7 @@ async function flushOfflineQueueOnce(userId) {
         }
       } else if (entry.type === 'bodyWeightOp') {
         if (entry.op === 'add') {
-          await fapi('/api/body-weight', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: clientIdFor(entry.id), weight: entry.weight, unit: entry.unit }) });
+          await fapi('/api/body-weight', { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: clientIdFor(entry.id), weight: entry.weight, unit: entry.unit, loggedAt: entry.loggedAt || entry.queuedAt }) });
         } else if (entry.op === 'update') {
           await fapi(`/api/body-weight/${entityRef(entry.id)}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ weight: entry.weight, unit: entry.unit }) });
         } else if (entry.op === 'delete') {
@@ -804,20 +814,24 @@ async function flushOfflineQueueOnce(userId) {
       } else if (entry.type === 'resetWeekly') {
         await fapi(`/api/weekly/reset?userId=${userId}`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
       } else if (entry.type === 'createSession') {
-        await fapi('/api/sessions', {
+        const created = await fapi('/api/sessions', {
           method: 'POST',
           offlineQueue: false,
-          body: JSON.stringify({ userId, clientId: sessionClientId(entry.sessionId), routineId: entityRef(entry.routineId) || null, groupId: entityRef(entry.groupId) || null, scheduleMode: entry.scheduleMode || 'FREE' })
+          body: JSON.stringify({ userId, clientId: sessionClientId(entry.sessionId), routineId: entityRef(entry.routineId) || null, groupId: entityRef(entry.groupId) || null, scheduleMode: entry.scheduleMode || 'FREE', startedAt: entry.queuedAt })
         });
+        if (created?.id && isLocalSessionId(entry.sessionId)) {
+          syncedSessionIds.set(Number(entry.sessionId), created.id);
+          newlySynced.push({ localId: Number(entry.sessionId), id: created.id });
+        }
       } else if (entry.type === 'log') {
-        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset) }) });
+        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset), completedAt: entry.queuedAt }) });
       } else if (entry.type === 'logUpdate') {
         // logId là id thật ở đây: chỉnh sửa trước khi set sync xong được gập vào mục 'log' (xem addToOfflineQueue)
         await fapi(`/api/logs/${entry.logId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
       } else if (entry.type === 'logDelete') {
         await fapi(`/api/logs/${entry.logId}?userId=${userId}`, { method: 'DELETE', offlineQueue: false });
       } else if (entry.type === 'complete') {
-        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/complete`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId }) });
+        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/complete`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, completedAt: entry.queuedAt }) });
       } else if (entry.type === 'deleteSession') {
         await fapi(`/api/sessions/${sessionRef(entry.sessionId)}`, { method: 'DELETE', offlineQueue: false, body: JSON.stringify({ userId }) });
       }
@@ -829,7 +843,8 @@ async function flushOfflineQueueOnce(userId) {
         for (const item of rest) { failed.push(item); failedOriginalKeys.push(JSON.stringify(item)); }
         break;
       }
-      if (isStaleOfflineQueueError(error)) { droppedCount += 1; continue; }
+      const stale = isStaleOfflineQueueError(error);
+      if (stale && !isTrainingDataEntry(entry)) { droppedCount += 1; continue; }
       // Chỉ tính lần thử khi server thật sự trả lỗi (có status); lỗi mạng thì không
       const serverRejected = Number(error?.status || 0) >= 400 && ![401, 408, 429].includes(Number(error.status));
       const kept = { ...entry };
@@ -837,7 +852,7 @@ async function flushOfflineQueueOnce(userId) {
         const attempts = (entry.attempts || 0) + 1;
         kept.attempts = attempts;
         kept.lastError = String(error?.message || '').slice(0, 200);
-        if (attempts >= MAX_SYNC_ATTEMPTS) kept.syncStatus = 'failed';
+        if (stale || attempts >= MAX_SYNC_ATTEMPTS) kept.syncStatus = 'failed';
       }
       const created = entryCreates(entry);
       if (created) blocked.add(created);
@@ -852,7 +867,19 @@ async function flushOfflineQueueOnce(userId) {
   const currentKeys = new Set(currentQueue.map((entry) => JSON.stringify(entry)));
   const stillPresentFailed = failed.filter((_, i) => currentKeys.has(failedOriginalKeys[i]));
   const addedDuringFlush = currentQueue.filter((entry) => !snapshotKeys.has(JSON.stringify(entry)));
-  saveOfflineQueue(userId, [...stillPresentFailed, ...addedDuringFlush]);
+  saveOfflineQueue(userId, [...stillPresentFailed, ...addedDuringFlush].map((entry) => (
+    entry.type !== 'createSession' && entry.sessionId !== undefined && syncedSessionIds.has(Number(entry.sessionId))
+      ? { ...entry, sessionId: syncedSessionIds.get(Number(entry.sessionId)) }
+      : entry
+  )));
+  for (const detail of newlySynced) {
+    try {
+      const key = `familyGymWorkout:${userId}`;
+      const saved = JSON.parse(localStorage.getItem(key) || 'null');
+      if (Number(saved?.sessionId) === detail.localId) localStorage.setItem(key, JSON.stringify({ ...saved, sessionId: detail.id }));
+      window.dispatchEvent(new CustomEvent('gym-session-synced', { detail }));
+    } catch {}
+  }
   if (droppedCount > 0) {
     try { window.dispatchEvent(new CustomEvent('gym-sync-dropped', { detail: { count: droppedCount } })); } catch {}
   }
@@ -954,7 +981,9 @@ function cacheExercisePreferenceMutation(userId, exerciseId, patch = {}) {
         metricSchema: patch.metricSchema ?? cached.metricSchema,
         inputOptions: patch.inputOptions ?? cached.inputOptions,
         defaultDurationUnit: patch.defaultDurationUnit ?? cached.defaultDurationUnit,
-        defaultDistanceUnit: patch.defaultDistanceUnit ?? cached.defaultDistanceUnit
+        defaultDistanceUnit: patch.defaultDistanceUnit ?? cached.defaultDistanceUnit,
+        targetReps: patch.targetReps ?? cached.targetReps,
+        loadDirection: patch.loadDirection ?? cached.loadDirection
       };
       dataStore.setItem(key, JSON.stringify(next));
       routeGetResponseToStore(path, next);
@@ -1040,8 +1069,8 @@ function offlineSessionPayload(userId, createEntry, pendingLogs = []) {
   const sessionId = Number(createEntry.sessionId);
   const routines = cachedRoutines(userId);
   const groups = cachedGroups(userId);
-  const routine = createEntry.routineId ? routines.find((item) => Number(item.id) === Number(createEntry.routineId)) : null;
-  const group = createEntry.groupId ? groups.find((item) => Number(item.id) === Number(createEntry.groupId)) : null;
+  const routine = createEntry.routineId ? routines.find((item) => String(item.id) === String(createEntry.routineId)) : null;
+  const group = createEntry.groupId ? groups.find((item) => String(item.id) === String(createEntry.groupId)) : null;
   const baseExercises = routine?.exercises || group?.exercises || [];
   const exercises = addPendingCountsToExercises(baseExercises, pendingLogs, sessionId);
   return {
@@ -1242,11 +1271,11 @@ function applyOfflineScheduleMutations(userId, payload = {}) {
         ? Number(rule.day_of_week) === Number(entry.dayOfWeek)
         : Number(rule.order_index) === Number(entry.orderIndex));
     rules = rules.filter((rule) => !keyMatch(rule));
-    const routine = routines.find((item) => Number(item.id) === Number(entry.routineId));
+    const routine = routines.find((item) => String(item.id) === String(entry.routineId));
     rules.push({
       id: entry.ruleId || `offline_${entry.tempId || `${entry.mode}_${entry.dayOfWeek ?? entry.orderIndex}`}`,
       user_id: userId,
-      routine_id: Number(entry.routineId),
+      routine_id: isLocalEntityId(entry.routineId) ? entry.routineId : Number(entry.routineId),
       routine_name: routine?.name || '',
       mode: entry.mode,
       day_of_week: entry.mode === 'FIXED' ? Number(entry.dayOfWeek) : null,
@@ -1301,7 +1330,7 @@ function applyOfflineQueueToCachedApi(path, data) {
       .filter((entry) => Number(entry.sessionId) === sessionId && String(entry.exerciseId) === String(exerciseId))
       .filter((entry, index) => !existingOfflineKeys.has(`${sessionId}:${exerciseId}:${entry.setIndex || current.length + index + 1}:${entry.queuedAt || ''}`))
       .map((entry, index) => ({
-        id: entry.id || entry.tempId || `offline_${sessionId}_${exerciseId}_${index}`,
+        id: entry.localLogId || entry.id || entry.tempId || `offline_${sessionId}_${exerciseId}_${index}`,
         session_id: sessionId,
         exercise_id: exerciseId,
         set_index: Number(entry.setIndex || 0) || current.length + index + 1,
@@ -1333,7 +1362,9 @@ function applyOfflineQueueToCachedApi(path, data) {
         metricSchema: mergedPatch.metricSchema ?? result.metricSchema,
         inputOptions: mergedPatch.inputOptions ?? result.inputOptions,
         defaultDurationUnit: mergedPatch.defaultDurationUnit ?? result.defaultDurationUnit,
-        defaultDistanceUnit: mergedPatch.defaultDistanceUnit ?? result.defaultDistanceUnit
+        defaultDistanceUnit: mergedPatch.defaultDistanceUnit ?? result.defaultDistanceUnit,
+        targetReps: mergedPatch.targetReps ?? result.targetReps,
+        loadDirection: mergedPatch.loadDirection ?? result.loadDirection
       };
     }
 
@@ -1628,6 +1659,7 @@ const formatPaceValue = (secondsPerKm, settings = {}) => {
   return `${formatDuration(displaySeconds)} / ${unit === 'mile' ? 'mile' : 'km'}`;
 };
 const formatPrItem = (item, settings = {}, fallbackUnit = 'kg', t = createT(settings?.locale || 'en-US')) => {
+  if (item?.kind === 'assist') return t('pr_assist', formatWeight(item.value, item.unit || fallbackUnit), item.reps);
   if (!item || !Number(item.value)) return '';
   switch (item.kind) {
     case 'one_rm':
@@ -1676,6 +1708,11 @@ const setPrValueForKind = (kind, set) => {
   }
 };
 const setPrValue = (set, template, settings = {}) => setPrValueForKind(templatePrimaryChain(template)[0], set);
+const setBeatsPrItem = (set, template, prItem, settings) => {
+  // Bài trợ lực: ít kg trợ lực hơn là kỷ lục, 0 kg là tốt nhất
+  if (prItem?.kind === 'assist') return Number(set?.reps || 0) > 0 && setPrValueForKind('weight', set) < Number(prItem.value || 0);
+  return setBeatsPr(setPrValue(set, template, settings), prItem);
+};
 const setBeatsPr = (value, prItem) => {
   if (!prItem || !Number(value)) return false;
   if (prItem.kind === 'pace' || prItem.kind === 'metric_pace') return Number(value) < Number(prItem.value || Infinity);
@@ -2005,21 +2042,12 @@ function bustCacheIfNeeded() {
         .then((registrations) => Promise.all(registrations.map((registration) => registration.update())))
         .catch(() => {});
     }
-    if (window.caches?.keys) {
-      window.caches.keys()
-        .then((keys) => Promise.all(keys.filter((key) => key.startsWith('workbox-') || key.startsWith('precache-')).map((key) => window.caches.delete(key))))
-        .catch(() => {});
-    }
-    // Xoá tất cả API cache cũ để force fresh fetch
-    for (const key of dataStore.keys()) {
-      if (key.startsWith(API_CACHE_PREFIX) || key.startsWith('gymStore:')) {
-        dataStore.removeItem(key);
-      }
-    }
+    // Không xoá cache app/dữ liệu ở đây: ngay sau khi cập nhật mà mất mạng thì đó là thứ duy nhất còn mở được.
+    // Workbox tự dọn bản cũ (cleanupOutdatedCaches), còn dữ liệu API luôn được lấy mới khi có mạng.
     localStorage.setItem(CACHE_BUST_KEY, CURRENT_CACHE_VERSION);
   } catch {}
 }
-const API_CACHE_GET_PATTERNS = ['/api/bootstrap', '/api/groups', '/api/routines', '/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/exercises', '/api/body-weight', '/api/body-composition', '/api/analytics'];
+const API_CACHE_GET_PATTERNS = ['/api/bootstrap', '/api/groups', '/api/routines', '/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/exercises', '/api/body-weight', '/api/body-composition', '/api/analytics', '/api/offline-sets'];
 const WORKOUT_CACHE_PATTERNS = ['/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/analytics'];
 
 function shouldCacheApi(path) {
@@ -2129,10 +2157,9 @@ function recalcWeeklyStatsFromHistory(dashboard, settings = {}) {
     byActivityMap.set(name, current);
   }
   const byDay = Array.from({ length: 7 }, (_, index) => {
-    const date = new Date(week.weekStartIso);
-    date.setDate(date.getDate() + index);
-    const day = localIsoDate(date);
-    const dayRows = rows.filter((row) => String(row.completed_at || row.started_at || '').slice(0, 10) === day);
+    const [year, month, date] = week.weekStartIso.split('-').map(Number);
+    const day = localIsoDate(new Date(year, month - 1, date + index));
+    const dayRows = rows.filter((row) => historyRowLocalDay(row) === day);
     return {
       day,
       sessions: dayRows.length,
@@ -2277,7 +2304,7 @@ function buildOptimisticCompleteRow(userId, sessionId, sessionData) {
       status: 'COMPLETED',
       started_at: startedAt,
       completed_at: nowIso,
-      duration_minutes: 1,
+      duration_minutes: Math.max(1, Math.round((Date.now() - (parseServerDate(startedAt)?.getTime() || Date.now())) / 60000)),
       sets: totalSets,
       exercises: completedExerciseCount,
       exercises_detail: exercisesDetail,
@@ -2413,7 +2440,8 @@ async function warmOfflineData(userId) {
     `/api/body-weight?userId=${userId}`,
     `/api/body-weight/recent?userId=${userId}`,
     `/api/body-composition?userId=${userId}`,
-    `/api/body-composition/ranges?userId=${userId}`
+    `/api/body-composition/ranges?userId=${userId}`,
+    `/api/offline-sets?userId=${userId}`
   ];
   const results = await Promise.allSettled(endpoints.map((endpoint) => api(endpoint)));
   const valueOf = (endpoint) => {
@@ -2973,12 +3001,12 @@ async function api(path, options = {}) {
           ? Number(r.day_of_week) === Number(body.dayOfWeek)
           : Number(r.order_index) === Number(body.orderIndex));
         const others = (store.scheduleRules || []).filter((r) => !isMatchSlot(r));
-        const routine = (store.routines || []).find((rt) => Number(rt.id) === Number(body.routineId));
+        const routine = (store.routines || []).find((rt) => String(rt.id) === String(body.routineId));
         return {
           ...store,
           scheduleRules: [...others, {
             id: ruleId,
-            routine_id: Number(body.routineId),
+            routine_id: isLocalEntityId(body.routineId) ? body.routineId : Number(body.routineId),
             routine_name: routine?.name || '',
             mode: body.mode,
             day_of_week: body.mode === 'FIXED' ? Number(body.dayOfWeek) : null,
@@ -3378,6 +3406,13 @@ function App() {
   const [boot, setBoot] = useState(cachedBoot);
   const [refresh, setRefresh] = useState(0);
   const [workout, setWorkout] = useState(null);
+  useEffect(() => {
+    const onSynced = (event) => setWorkout((current) => (
+      current && Number(current.sessionId) === event.detail.localId ? { ...current, sessionId: event.detail.id } : current
+    ));
+    window.addEventListener('gym-session-synced', onSynced);
+    return () => window.removeEventListener('gym-session-synced', onSynced);
+  }, []);
 
   useEffect(() => {
     const onExpired = () => {
@@ -3655,9 +3690,9 @@ function Login({ onLogin }) {
           </div>
         )}
         <label className="label">{t('login_username')}</label>
-        <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} />
+        <input className="input" autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} />
         <label className="label mt-4">{t('login_password')}</label>
-        <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+        <input className="input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
         <label className="mt-4 flex items-center gap-2 text-sm font-bold text-teal-950">
           <input
             type="checkbox"
@@ -3669,7 +3704,6 @@ function Login({ onLogin }) {
         </label>
         {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
         <button className="primary mt-5">{t('login_btn')}</button>
-        <p className="mt-4 text-xs text-teal-950">{t('login_hint')}</p>
       </form>
     </div>
   );
@@ -3933,7 +3967,7 @@ function Dashboard({ userId, onStart, refresh, settings, onChanged }) {
 
   const startRoutine = async (routine, initialIndex = 0, initialView = 'list') => {
     // Kiểm tra đã có buổi tập active cho routine này hôm nay chưa
-    const active = await api(`/api/sessions/active?userId=${userId}`);
+    const active = await api(`/api/sessions/active?userId=${userId}`).catch(() => null);
     const existing = active?.sessions?.find((s) => s.session.routine_id === routine.id);
     if (existing) {
       onStart({ sessionId: existing.session.id, initialIndex, initialView });
@@ -3943,7 +3977,7 @@ function Dashboard({ userId, onStart, refresh, settings, onChanged }) {
     onStart({ sessionId: session.id, initialIndex, initialView });
   };
   const startGroup = async (group) => {
-    const active = await api(`/api/sessions/active?userId=${userId}`);
+    const active = await api(`/api/sessions/active?userId=${userId}`).catch(() => null);
     const existing = active?.sessions?.find((s) => s.session.group_id === group.id);
     if (existing) {
       onStart({ sessionId: existing.session.id });
@@ -3970,9 +4004,9 @@ function Dashboard({ userId, onStart, refresh, settings, onChanged }) {
   };
   return (
     <section className="space-y-5">
-      <BodyWeightInput userId={userId} settings={settings} />
       {suggestion?.mode !== 'FREE' && <TodayWorkoutCard suggestion={suggestion} clock={clock} todaySummary={todaySummary} onStartRoutine={startRoutine} settings={settings} activeSession={activeSession} userId={userId} onChanged={loadAll} />}
       <FreeTraining routines={routineData.routines} groups={groups} onStartRoutine={startRoutine} onStartGroup={startGroup} />
+      <BodyWeightInput userId={userId} settings={settings} />
       <ActivityCalendar calendar={data?.activityCalendar || []} history={data?.recentHistory || []} settings={settings} />
       <WeeklyStatsCard
         stats={data?.weeklyStats}
@@ -4697,7 +4731,7 @@ function FreeTrainingSection({ title, items, empty, onStart }) {
           return (
             <button key={item.id} className="rounded-lg border border-slate-200 bg-white p-3 text-left" onClick={() => onStart(item)}>
               <div className="flex items-center gap-3">
-                <img src={exerciseAutoMediaUrl(thumbs[0])} className="h-14 w-14 rounded-md bg-slate-50 object-contain ring-1 ring-slate-200" />
+                <GifThumb exercise={thumbs[0]} autoplay className="h-14 w-14" rounded="rounded-md" bg="bg-slate-50 ring-1 ring-slate-200" />
                 <div className="min-w-0 flex-1">
                   <p className="font-bold text-slate-950">{item.name}</p>
                   <p className="text-sm text-teal-950">{t('exercises', (item.exercises || []).length)}</p>
@@ -4726,7 +4760,7 @@ function StartWorkoutPage({ userId, onStart, refresh, settings }) {
     syncPendingBeforeCatalogLoad(userId).finally(() => {
       api(`/api/groups?userId=${userId}`).catch(() => {});
       api(`/api/routines?userId=${userId}`).catch(() => {});
-      api(`/api/sessions/active?userId=${userId}`).then((payload) => setActiveSessions(payload?.sessions || (payload?.session ? [payload] : [])));
+      api(`/api/sessions/active?userId=${userId}`).then((payload) => setActiveSessions(payload?.sessions || (payload?.session ? [payload] : []))).catch(() => {});
     });
   }, [userId, refresh]);
 
@@ -5833,9 +5867,46 @@ function SupersetPlayerPanel({ context, exercise, sets, currentSet, weightUnit, 
   );
 }
 
+// Chỉ nêu số kg/khối lượng khi bài có dùng tạ; plank, chạy bộ... đã có kết quả ở từng set
+const usesLoad = (exercise) => !['bodyweight', 'timed', 'mobility', 'distance', 'running', 'stairclimber', 'cycling', 'elliptical', 'rowing'].includes(normalizeTemplate(exercise.logTemplate));
+function exerciseResultText(exercise, t) {
+  const parts = [`${exercise.sets.length} ${t('set')}`];
+  if (usesLoad(exercise) && (exercise.assisted || exercise.maxWeight > 0)) {
+    if (exercise.assisted) parts.push(t('progress_assist', formatOneDecimal(exercise.maxWeight || 0)));
+    else parts.push(`max ${formatOneDecimal(exercise.maxWeight)} kg`, `vol ${formatOneDecimal(exercise.volume || 0)}`);
+  }
+  return parts.join(' · ');
+}
+const PROGRESS_STYLE = {
+  improved: { arrow: '▲', className: 'text-emerald-700' },
+  same: { arrow: '●', className: 'text-slate-500' },
+  declined: { arrow: '▼', className: 'text-amber-700' },
+  first: { arrow: '★', className: 'text-sky-700' }
+};
+// Kết luận do server tính (shared/progress.js): với bài trợ lực, giảm kg là tiến bộ
+function ExerciseProgressLine({ exercise }) {
+  const t = useLang();
+  const status = PROGRESS_STYLE[exercise.progress] ? exercise.progress : 'same';
+  const style = PROGRESS_STYLE[status];
+  const signed = (value) => `${value > 0 ? '+' : ''}${formatOneDecimal(value)}`;
+  const weightDiff = Number(exercise.maxWeight || 0) - Number(exercise.previousMaxWeight || 0);
+  const volumeDiff = Number(exercise.volume || 0) - Number(exercise.previousVolume || 0);
+  const parts = [];
+  if (status !== 'first' && usesLoad(exercise)) {
+    if (Math.abs(weightDiff) >= 0.05) parts.push(`${signed(weightDiff)} kg`);
+    if (!exercise.assisted && Math.abs(volumeDiff) >= 0.05) parts.push(`vol ${signed(volumeDiff)}`);
+  }
+  return (
+    <p className={`text-xs font-bold ${style.className}`}>
+      {style.arrow} {t(`progress_${status}`)}{parts.length ? ` (${parts.join(' · ')})` : ''}{exercise.isPr ? ' · 🏆 PR' : ''}
+    </p>
+  );
+}
+
 function SessionDetail({ detail, settings }) {
   const t = useLang();
   if (!detail) return <div className="mt-3 rounded-md bg-slate-50 p-3 text-sm text-slate-600">{t('detail_loading')}</div>;
+  const comparable = detail.summary.comparableCount ?? detail.summary.exerciseCount ?? 0;
   const statusText = detail.summary.effectiveness >= 60
     ? t('detail_effective')
     : detail.summary.effectiveness >= 30
@@ -5851,29 +5922,21 @@ function SessionDetail({ detail, settings }) {
         <div className="rounded-md bg-slate-50 p-2"><p className="text-xs text-slate-500">{t('detail_sets')}</p><strong>{detail.summary.totalSets}</strong></div>
         <div className="rounded-md bg-slate-50 p-2"><p className="text-xs text-slate-500">{t('detail_volume')}</p><strong>{formatOneDecimal(detail.summary.totalVolume)}</strong></div>
       </div>
-      <p className="rounded-md bg-orange-50 p-2 text-sm font-bold text-orange-900">{statusText} · {t('detail_improved', detail?.summary?.improvedCount || 0, detail?.summary?.exerciseCount || 0)}</p>
+      <p className="rounded-md bg-orange-50 p-2 text-sm font-bold text-orange-900">{comparable > 0 ? `${statusText} · ${t('detail_improved', detail.summary.improvedCount || 0, comparable)}` : t('progress_first')}</p>
       <div className="space-y-2">
         {(detail?.exercises || []).map((exercise) => {
-          const volume = Number(formatOneDecimal(exercise.volume || 0));
-          const previousVolume = Number(formatOneDecimal(exercise.previousVolume || 0));
-          const maxWeight = Number(formatOneDecimal(exercise.maxWeight || 0));
-          const previousMaxWeight = Number(formatOneDecimal(exercise.previousMaxWeight || 0));
-          const volumeDiff = Number(formatOneDecimal(volume - previousVolume));
-          const weightDiff = Number(formatOneDecimal(maxWeight - previousMaxWeight));
           return (
             <div key={exercise.id} className="rounded-md bg-slate-50 p-2">
               <div className="flex gap-2">
                 <GifThumb exercise={exercise} />
                 <div className="min-w-0 flex-1">
                   <p className="font-bold">{exercise.name}</p>
-                  <p className="text-xs text-slate-600">{exercise.sets.length} set · max {formatOneDecimal(maxWeight)} kg · volume {formatOneDecimal(volume)}</p>
-                  <p className={`text-xs font-bold ${volumeDiff > 0 || weightDiff > 0 ? 'text-green-700' : 'text-slate-500'}`}>
-                    {t('detail_vs_prev', `${volumeDiff >= 0 ? '+' : ''}${formatOneDecimal(volumeDiff)}`, `${weightDiff >= 0 ? '+' : ''}${formatOneDecimal(weightDiff)}`)}
-                  </p>
+                  <p className="text-xs text-slate-600">{exerciseResultText(exercise, t)}</p>
+                  <ExerciseProgressLine exercise={exercise} />
                 </div>
               </div>
               <div className="mt-2 grid grid-cols-3 gap-1 text-xs">
-                {exercise.sets.map((set) => <span key={set.id} className="rounded bg-white px-2 py-1">Set {set.setIndex}: {formatOneDecimal(set.weightKg)}kg x {set.reps}</span>)}
+                {exercise.sets.map((set) => <span key={set.id} className="rounded bg-white px-2 py-1">Set {set.setIndex}: {describePrimarySetByTemplate(set, exercise.logTemplate, settings)}</span>)}
               </div>
               <div className="mt-2 rounded-md border border-dashed border-slate-200 bg-white p-2">
                 <p className="mb-1 text-xs font-bold text-slate-500">
@@ -5881,7 +5944,7 @@ function SessionDetail({ detail, settings }) {
                 </p>
                 {exercise.previous.length ? (
                   <div className="grid grid-cols-3 gap-1 text-xs">
-                    {exercise.previous.map((set) => <span key={set.id} className="rounded bg-slate-50 px-2 py-1">Set {set.setIndex}: {set.weightKg}kg x {set.reps}</span>)}
+                    {exercise.previous.map((set) => <span key={set.id} className="rounded bg-slate-50 px-2 py-1">Set {set.setIndex}: {describePrimarySetByTemplate(set, exercise.logTemplate, settings)}</span>)}
                   </div>
                 ) : (
                   <p className="text-xs text-slate-500">{t('detail_no_prev')}</p>
@@ -6992,7 +7055,7 @@ function gradeFromDetail(detail, t) {
   const volumeArrow = !hasPreviousVolume ? '' : volumeDiff > 0 ? '▲' : volumeDiff < 0 ? '▼' : '●';
   const volumeColor = !hasPreviousVolume ? '#fff' : volumeDiff > 0 ? '#86efac' : volumeDiff < 0 ? '#f87171' : '#fff';
   const volumeDiffDisplay = hasPreviousVolume ? `${volumeArrow} ${volumeDiff > 0 ? '+' : ''}${formatOneDecimal(volumeDiff)} kg` : '';
-  const grade = s?.improvedCount >= Math.ceil((s?.exerciseCount || 1) * 0.6) ? 'great' : s?.improvedCount > 0 ? 'ok' : 'start';
+  const grade = s?.improvedCount >= Math.ceil((s?.comparableCount || s?.exerciseCount || 1) * 0.6) ? 'great' : s?.improvedCount > 0 ? 'ok' : 'start';
   const gradeText = { great: t('summary_great'), ok: t('summary_ok'), start: t('summary_start') }[grade];
   const gradeGradient = { great: 'linear-gradient(135deg,#6366f1,#a855f7,#ec4899)', ok: 'linear-gradient(135deg,#f05a28,#f59e0b)', start: 'linear-gradient(135deg,#0ea5e9,#14b8a6)' }[grade];
   return { volumeDisplay, volumeArrow, volumeColor, volumeDiffDisplay, gradeText, gradeGradient };
@@ -7007,7 +7070,7 @@ const ShareCardImage = React.forwardRef(function ShareCardImage({ detail, sessio
       <div style={{ padding: 28, color: '#fff' }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-          <div style={{ fontSize: 11, fontWeight: 800, textTransform: 'uppercase', letterSpacing: 1, opacity: 0.75 }}>💪 Workout Summary</div>
+          <div style={{ fontSize: 11, fontWeight: 800, textTransform: 'uppercase', letterSpacing: 1, opacity: 0.75 }}>💪 {t('summary_title')}</div>
           <div style={{ fontSize: 11, fontWeight: 700, opacity: 0.75 }}>{formatDate(session?.completed_at || session?.started_at, settings, { day: '2-digit', month: '2-digit', year: 'numeric' })}</div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
@@ -7020,10 +7083,10 @@ const ShareCardImage = React.forwardRef(function ShareCardImage({ detail, sessio
         {/* Stats */}
         <div style={{ display: 'flex', gap: 8, marginBottom: 20 }}>
           {[
-            { label: 'Duration', value: `${session?.duration_minutes}`, unit: 'min' },
-            { label: 'Exercises', value: s?.exerciseCount, unit: '' },
-            { label: 'Sets', value: s?.totalSets, unit: '' },
-            { label: 'Volume', value: `${volumeArrow ? `${volumeArrow} ` : ''}${volumeDisplay}`, unit: 'kg', color: volumeColor, sub: volumeDiffDisplay },
+            { label: t('summary_duration'), value: `${session?.duration_minutes}`, unit: 'min' },
+            { label: t('summary_exercises'), value: s?.exerciseCount, unit: '' },
+            { label: t('summary_sets'), value: s?.totalSets, unit: '' },
+            { label: t('summary_volume'), value: `${volumeArrow ? `${volumeArrow} ` : ''}${volumeDisplay}`, unit: 'kg', color: volumeColor, sub: volumeDiffDisplay },
           ].map((stat) => (
             <div key={stat.label} style={{ flex: 1, background: 'rgba(255,255,255,0.18)', borderRadius: 12, padding: '10px 6px', textAlign: 'center' }}>
               <div style={{ fontSize: 20, fontWeight: 900, lineHeight: 1, color: stat.color || '#fff' }}>{stat.value}<span style={{ fontSize: 10, opacity: 0.75 }}> {stat.unit}</span></div>
@@ -7037,7 +7100,7 @@ const ShareCardImage = React.forwardRef(function ShareCardImage({ detail, sessio
           {(exercises || []).map((exercise) => {
             const volume = Number(formatOneDecimal(exercise.volume || 0));
             const previousVolume = Number(formatOneDecimal(exercise.previousVolume || 0));
-            const isPR = exercise.maxWeight > exercise.previousMaxWeight;
+            const isPR = Boolean(exercise.isPr);
             const volDiff = volume - previousVolume;
             const hasPrevious = previousVolume > 0;
             const volArrow = !hasPrevious ? '' : volDiff > 0 ? '▲' : volDiff < 0 ? '▼' : '●';
@@ -7049,10 +7112,10 @@ const ShareCardImage = React.forwardRef(function ShareCardImage({ detail, sessio
                   : <div style={{ width: 36, height: 36, flexShrink: 0, borderRadius: 8, background: 'rgba(255,255,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16 }}>🏋️</div>}
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.5, paddingTop: 2 }}>{exercise.name}</div>
-                  <div style={{ fontSize: 11, opacity: 0.75, lineHeight: 1.5 }}>{exercise.sets.length} sets · max {formatOneDecimal(exercise.maxWeight)} kg</div>
+                  <div style={{ fontSize: 11, opacity: 0.75, lineHeight: 1.5 }}>{exerciseResultText(exercise, t)}</div>
                 </div>
                 <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                  <div style={{ fontSize: 12, fontWeight: 800, color: volColor, lineHeight: 1.5 }}>{volArrow} {formatOneDecimal(volume)} kg</div>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: volColor, lineHeight: 1.5 }}>{volume > 0 ? `${volArrow} ${formatOneDecimal(volume)} kg` : exercise.progress === 'improved' ? '▲' : ''}</div>
                   {isPR && <div style={{ fontSize: 10, fontWeight: 800, background: 'rgba(255,255,255,0.25)', borderRadius: 6, padding: '2px 7px', marginTop: 2, lineHeight: 1.5 }}>🏆 PR</div>}
                 </div>
               </div>
@@ -7078,10 +7141,10 @@ async function captureShareCard(node) {
   return canvas;
 }
 
-function downloadCanvas(canvas, sessionName) {
+function downloadImageUrl(url, sessionName) {
   const a = document.createElement('a');
-  a.href = canvas.toDataURL('image/png');
-  a.download = `gym-${sessionName.replace(/[^a-zA-Z0-9]/g, '-')}-${new Date().toISOString().slice(0, 10)}.png`;
+  a.href = url;
+  a.download = `gym-${String(sessionName || 'workout').replace(/[^\p{L}\p{N}]+/gu, '-')}-${new Date().toISOString().slice(0, 10)}.png`;
   a.click();
 }
 
@@ -7118,7 +7181,7 @@ function WorkoutSummary({ summary, settings, onClose, userId, checkDonate }) {
   const handleDownload = async () => {
     const result = shareImageUrl ? { url: shareImageUrl } : await generateShareImage();
     if (!result) return;
-    downloadCanvas(result.canvas, sessionName);
+    downloadImageUrl(result.url, sessionName);
   };
 
   const handleShare = async () => {
@@ -7194,10 +7257,10 @@ function WorkoutSummary({ summary, settings, onClose, userId, checkDonate }) {
         </div>
 
         {/* Improved badge */}
-        {s?.exerciseCount > 0 && (
+        {(s?.comparableCount ?? s?.exerciseCount) > 0 && (
           <div className="mt-3 flex items-center gap-1.5 rounded-xl bg-white/20 px-3 py-2 text-sm font-bold">
             <TrendingUp size={15} />
-            {t('summary_improved', s.improvedCount, s.exerciseCount)}
+            {t('summary_improved', s.improvedCount, s.comparableCount ?? s.exerciseCount)}
           </div>
         )}
       </div>
@@ -7205,13 +7268,7 @@ function WorkoutSummary({ summary, settings, onClose, userId, checkDonate }) {
       {/* Exercise list */}
       <div className="space-y-2">
         {exercises?.map((exercise) => {
-          const volume = Number(formatOneDecimal(exercise.volume || 0));
-          const previousVolume = Number(formatOneDecimal(exercise.previousVolume || 0));
-          const maxWeight = Number(formatOneDecimal(exercise.maxWeight || 0));
-          const previousMaxWeight = Number(formatOneDecimal(exercise.previousMaxWeight || 0));
-          const volumeDiff = Number(formatOneDecimal(volume - previousVolume));
-          const maxDiff = Number(formatOneDecimal(maxWeight - previousMaxWeight));
-          const improved = volume > previousVolume || maxWeight > previousMaxWeight;
+          const improved = exercise.progress === 'improved';
           return (
             <div key={exercise.id} className={`flex items-center gap-3 rounded-xl border p-3 ${improved ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200 bg-white'}`}>
               {exercise.imageUrl
@@ -7219,8 +7276,8 @@ function WorkoutSummary({ summary, settings, onClose, userId, checkDonate }) {
                 : <span className="grid h-10 w-10 shrink-0 place-items-center rounded bg-slate-100 text-xl">🏋️</span>}
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-bold">{exercise.name}</p>
-                <p className="text-xs text-slate-500">{exercise.sets.length} sets · max {formatOneDecimal(maxWeight)} kg · vol {formatOneDecimal(volume)}</p>
-                {improved && <p className="text-xs font-bold text-emerald-600">▲ {volume > previousVolume ? `vol +${formatOneDecimal(volumeDiff)}` : ''}{maxWeight > previousMaxWeight ? ` max +${formatOneDecimal(maxDiff)}kg` : ''}</p>}
+                <p className="text-xs text-slate-500">{exerciseResultText(exercise, t)}</p>
+                <ExerciseProgressLine exercise={exercise} />
               </div>
             </div>
           );
@@ -7457,6 +7514,50 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
   );
 }
 
+// Mục tiêu reps + chiều tiến bộ của bài, và lý do mức tạ hôm nay được đề xuất như vậy
+function ProgressRulePanel({ exercise, plan, enabled, unit, targetReps, direction, onChange }) {
+  const t = useLang();
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(String(targetReps));
+  useEffect(() => { setDraft(String(targetReps)); }, [targetReps, exercise?.id]);
+  const assisted = isAssistedExercise(exercise, direction);
+  const step = unit === 'lb' ? '5 lb' : '2.5 kg';
+  const message = !enabled ? t('rule_off')
+    : plan.advance ? t(assisted ? 'rule_reduce' : 'rule_increase', targetReps, step)
+      : plan.advance === false ? t('rule_hold', targetReps)
+        : t(assisted ? 'rule_first_assist' : 'rule_first', targetReps);
+  const commit = () => {
+    const value = Math.max(1, Math.min(100, Math.round(Number(draft) || targetReps)));
+    setDraft(String(value));
+    if (value !== targetReps) onChange({ targetReps: value });
+  };
+  return (
+    <div className={`rounded-xl border p-3 ${enabled && plan.advance ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200 bg-slate-50'}`} data-testid="progress-rule">
+      <button type="button" className="flex w-full items-center gap-2 text-left" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        <TrendingUp size={18} className={enabled && plan.advance ? 'text-emerald-700' : 'text-slate-500'} />
+        <span className="min-w-0 flex-1 text-sm font-semibold text-slate-800">{message}</span>
+        <ChevronRight size={16} className={`shrink-0 text-slate-400 transition-transform ${open ? 'rotate-90' : ''}`} />
+      </button>
+      {open && (
+        <div className="mt-3 grid grid-cols-[7rem_minmax(0,1fr)] items-end gap-3">
+          <label className="text-xs font-bold text-slate-600">
+            {t('rule_target_reps')}
+            <input className="input compact-input mt-1" type="number" inputMode="numeric" min="1" max="100" value={draft} onChange={(e) => setDraft(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} />
+          </label>
+          <label className="text-xs font-bold text-slate-600">
+            {t('rule_direction')}
+            <select className="input compact-input mt-1 text-sm" value={direction} onChange={(e) => onChange({ loadDirection: e.target.value })}>
+              <option value="auto">{t('rule_auto', t(isAssistedExercise(exercise) ? 'rule_down' : 'rule_up'))}</option>
+              <option value="up">{t('rule_up')}</option>
+              <option value="down">{t('rule_down')}</option>
+            </select>
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function WorkoutLogger({ userId, workout, settings, onClose }) {
   const t = useLang();
   const dialog = useAppDialog();
@@ -7471,6 +7572,16 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   const [sets, setSets] = useState([]);
   const [previousSets, setPreviousSets] = useState([]);
   const [allTimePR, setAllTimePR] = useState(0);
+  const [targetReps, setTargetReps] = useState(settings?.default_reps || 12);
+  const [loadDirection, setLoadDirection] = useState('auto');
+  const [loadPlan, setLoadPlan] = useState({ advance: null, deltaKg: 0 });
+  const [setsReloadKey, setSetsReloadKey] = useState(0);
+  // false | 'saving' | 'saved'. Chỉ nhả sau khi set đã tick được vẽ lại: nhả ngay khi server trả lời thì cú bấm
+  // thứ hai vẫn thấy set chưa tick và ghi thêm một set nữa.
+  const savingSetRef = React.useRef(false);
+  const lastTickRef = React.useRef({ setIndex: null, at: 0 });
+  useEffect(() => { if (savingSetRef.current === 'saved') savingSetRef.current = false; }, [sets]);
+  const noteTimerRef = React.useRef(null);
   const [prStats, setPrStats] = useState(null);
   const [note, setNote] = useState('');
   const [targetSets, setTargetSets] = useState(3);
@@ -7524,6 +7635,26 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     el.addEventListener('touchmove', handleMove, { passive: false });
     return () => el.removeEventListener('touchmove', handleMove);
   }, []);
+  // Giữ màn hình sáng khi đang tập (tuỳ chọn). Hệ thống tự nhả khoá khi chuyển app nên phải xin lại lúc quay về.
+  useEffect(() => {
+    if (!settings?.keep_screen_awake || !navigator.wakeLock?.request) return undefined;
+    let lock = null;
+    let ended = false;
+    const acquire = async () => {
+      if (ended || document.visibilityState !== 'visible') return;
+      try {
+        const next = await navigator.wakeLock.request('screen');
+        if (ended) next.release().catch(() => {}); else lock = next;
+      } catch {}
+    };
+    acquire();
+    document.addEventListener('visibilitychange', acquire);
+    return () => {
+      ended = true;
+      document.removeEventListener('visibilitychange', acquire);
+      lock?.release().catch(() => {});
+    };
+  }, [settings?.keep_screen_awake]);
   const previousTimer = React.useRef(0);
   const defaultWeightUnit = settings?.default_weight_unit || 'kg';
   const weightStepsKgOptions = useMemo(() => parseWeightSteps(settings?.weight_steps_kg, defaultKgOptions, 'kg'), [settings?.weight_steps_kg]);
@@ -7627,7 +7758,9 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   useEffect(() => {
     if (!isOnline) return;
     flushOfflineQueue(userId).then((synced) => {
-      if (synced > 0) dialog.alert(t('offline_synced', synced));
+      if (synced <= 0) return;
+      setSetsReloadKey((key) => key + 1);
+      dialog.alert(t('offline_synced', synced));
     });
   }, [isOnline]);
   const exercise = data?.exercises?.[index];
@@ -7665,19 +7798,37 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       setTargetSets(target);
       const current = payload.current || [];
       const manualSetMap = new Map((payload.manualSets || []).map((row) => [row.setIndex, row]));
+      const nextDirection = payload.loadDirection || 'auto';
+      const repGoal = Number(payload.targetReps || settings?.default_reps || 12);
+      const usesWeightAndReps = templateHasWeight(nextTemplate) && templateHasReps(nextTemplate);
+      const plan = nextLoadPlan({
+        previous: payload.previous || [],
+        targetReps: repGoal,
+        targetSets: target,
+        stepKg: defaultWeightUnit === 'lb' ? lbToKg(5) : 2.5,
+        assisted: isAssistedExercise(exercise, nextDirection),
+        enabled: Boolean(settings?.progressive_overload) && usesWeightAndReps
+      });
+      setLoadDirection(nextDirection);
+      setTargetReps(repGoal);
+      setLoadPlan(plan);
       const buildDraftSet = (setIndex) => {
-        const previous = payload.previous?.[setIndex - 1];
+        // Nhiều set hơn buổi trước thì các set thêm lấy theo set cuối của buổi trước
+        const previous = payload.previous?.[Math.min(setIndex, payload.previous.length) - 1];
         const lastCurrent = current[current.length - 1];
         const perSet = manualSetMap.get(setIndex);
-        const preferredManualKg = perSet?.manualWeightKg ?? (payload.weightMode === 'MANUAL' && payload.manualWeightKg !== null ? Number(payload.manualWeightKg) : null);
-        const preferredManualLb = perSet?.manualWeightLb ?? (payload.weightMode === 'MANUAL' && payload.manualWeightLb !== null ? Number(payload.manualWeightLb) : null);
+        const savedManualKg = perSet?.manualWeightKg ?? (payload.weightMode === 'MANUAL' && payload.manualWeightKg !== null ? Number(payload.manualWeightKg) : null);
+        const savedManualLb = perSet?.manualWeightLb ?? (payload.weightMode === 'MANUAL' && payload.manualWeightLb !== null ? Number(payload.manualWeightLb) : null);
         const defaultReps = payload.defaultReps ?? 12;
         const defaultWeightKg = payload.defaultWeightKg ?? null;
-        const overloadStepKg = defaultWeightUnit === 'lb' ? lbToKg(5) : 2.5;
-        const suggestedPreviousWeight = settings?.progressive_overload && previous?.reps >= defaultReps
-          ? Number((Number(previous.weight_kg || 0) + overloadStepKg).toFixed(2))
-          : previous?.weight_kg;
-        const baseWeightKg = preferredManualKg ?? defaultWeightKg ?? suggestedPreviousWeight ?? lastCurrent?.weight_kg ?? 20;
+        // Mỗi set theo đúng set tương ứng của buổi trước (giữ được pyramid/drop set), cộng/trừ một nấc nếu đã đạt mục tiêu.
+        // Số nhập tay chỉ được ưu tiên khi người dùng đã sửa nó sau buổi trước.
+        const suggestedPreviousWeight = previous ? applyLoadDelta(previous.weight_kg, plan.deltaKg) : undefined;
+        const manualIsNewer = (kg) => kg !== null && kg !== undefined && (!previous || Math.abs(Number(kg) - Number(previous.weight_kg || 0)) > 0.3);
+        const manualLbActive = nextInputOptions.template.weightMode === 'MANUAL' && nextInputOptions.template.manualUnit === 'lb';
+        const preferredManualKg = !manualLbActive && manualIsNewer(savedManualKg) ? savedManualKg : null;
+        const preferredManualLb = manualLbActive && savedManualLb !== null && manualIsNewer(lbToKg(savedManualLb)) ? savedManualLb : null;
+        const baseWeightKg = preferredManualKg ?? suggestedPreviousWeight ?? lastCurrent?.weight_kg ?? defaultWeightKg ?? 20;
         const manualKg = preferredManualKg ?? baseWeightKg;
         const manualLb = preferredManualLb ?? Number(kgToLb(baseWeightKg).toFixed(1));
         return {
@@ -7689,7 +7840,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
             : 0,
           manualKg,
           manualLb,
-          reps: templateHasReps(nextTemplate) ? (previous?.reps ?? lastCurrent?.reps ?? defaultReps) : 0,
+          reps: templateHasReps(nextTemplate) ? (plan.advance ? repGoal : (previous?.reps ?? lastCurrent?.reps ?? defaultReps)) : 0,
           metrics: { ...(previous?.metrics || {}), ...(lastCurrent?.metrics || {}) },
           done: false
         };
@@ -7713,12 +7864,16 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
           .filter((entry) => entry.type === 'log' && Number(entry.sessionId) === Number(workout.sessionId) && String(entry.exerciseId) === requestedExerciseId)
           .sort((a, b) => Number(a.setIndex) - Number(b.setIndex))
           .map((entry) => ({ id: entry.localLogId, set_index: entry.setIndex, weight_kg: entry.weightKg, weight_unit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {} }));
-        applyPayload({ exerciseId: requestedExerciseId, previous: [], current: queuedLogs });
+        const saved = readApiCache(`/api/offline-sets?userId=${userId}`)?.[requestedExerciseId] || { previous: [] };
+        const pendingPreferences = getOfflineQueue(userId)
+          .filter((entry) => entry.type === 'exercisePreferenceUpdate' && String(entry.exerciseId) === requestedExerciseId)
+          .map((entry) => entry.patch || {});
+        applyPayload({ ...Object.assign({}, saved, ...pendingPreferences), exerciseId: requestedExerciseId, current: queuedLogs });
       });
     return () => {
       cancelled = true;
     };
-  }, [exercise?.id, userId, workout.sessionId]);
+  }, [exercise?.id, userId, workout.sessionId, setsReloadKey]);
   // startTimer: set thời điểm kết thúc theo thời gian thực
   const restNotificationRef = React.useRef(null);
 
@@ -8013,12 +8168,21 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     if (set.done) {
       const lastDone = [...sets].filter((s) => s.done).sort((a, b) => b.setIndex - a.setIndex)[0];
       if (!lastDone || lastDone.setIndex !== set.setIndex) return;
-      // Không cho untick set đã lưu offline (chưa sync lên server)
-      if (!set.id || String(set.id).startsWith('offline_')) return;
+      if (!set.id) return;
+      // Cú thứ hai của một lần bấm đúp không phải là ý muốn bỏ tick
+      if (lastTickRef.current.setIndex === set.setIndex && Date.now() - lastTickRef.current.at < 400) return;
       // Optimistic update trước
       setSets((old) => old.map((s) => s.setIndex === set.setIndex ? { ...s, done: false, id: undefined } : s));
       try {
-        await api(`/api/logs/${set.id}?userId=${userId}`, { method: 'DELETE' });
+        if (String(set.id).startsWith('offline_')) {
+          // Đang gửi dở thì chờ xong, rồi mới biết set còn nằm trong hàng đợi hay đã lên server
+          await flushInFlight.get(String(userId))?.catch(() => {});
+          const waiting = getOfflineQueue(userId).some((entry) => entry.type === 'log' && entry.localLogId === set.id);
+          if (waiting) addToOfflineQueue(userId, { type: 'logDelete', logId: set.id });
+          else await api(`/api/logs/c:${set.id}?userId=${userId}`, { method: 'DELETE' });
+        } else {
+          await api(`/api/logs/${set.id}?userId=${userId}`, { method: 'DELETE' });
+        }
       } catch {
         // DELETE thất bại — revert về trạng thái từ DB
         await refreshExerciseSets().catch(() => {});
@@ -8045,27 +8209,44 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     // Tick: bắt buộc theo thứ tự
     const prevUndone = sets.find((s) => !s.done && s.setIndex < set.setIndex);
     if (prevUndone) return;
+    // Bấm đúp khi mạng chậm: lần bấm thứ hai không được ghi thêm một set nữa
+    if (savingSetRef.current) return;
     const weightUnit = currentLogWeightUnit();
     const logWeightKg = currentLogWeightKg(set);
-    if (!isOnline) {
+    // Id do client sinh, gửi kèm cả khi online: gửi lại cùng set thì server trả về set đã có
+    const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    // Buổi tập tạo khi offline mà server chưa nhận: set cũng phải đi qua hàng đợi, gửi thẳng sẽ bị 404
+    const sessionPending = isLocalSessionId(realSessionId(workout.sessionId));
+    if (!isOnline || sessionPending) {
       // Offline: lưu queue, dùng temp ID
-      const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
+      savingSetRef.current = 'saved';
+      lastTickRef.current = { setIndex: set.setIndex, at: Date.now() };
       setSets((old) => old.map((item) => item.setIndex === set.setIndex ? { ...item, id: tempId, weightKg: logWeightKg, weightUnit, done: true } : item));
       setData((current) => current ? { ...current, exercises: current.exercises.map((item) => item.id === exercise.id ? { ...item, completedSets: Number(item.completedSets || 0) + 1 } : item) } : current);
       if (!options.skipTimer) startTimer(Number(settings?.rest_seconds || 60));
+      if (isOnline) flushOfflineQueue(userId).catch(() => {});
       return;
     }
     let result;
+    savingSetRef.current = 'saving';
     try {
-      result = await api(`/api/sessions/${workout.sessionId}/logs`, { method: 'POST', body: JSON.stringify({ userId, exerciseId: exercise.id, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) }) });
-      await saveWeightPreference({ defaultReps: set.reps, defaultWeightKg: logWeightKg, weightMode, logTemplate, metricSchema, inputOptions });
+      result = await api(`/api/sessions/${realSessionId(workout.sessionId)}/logs`, { method: 'POST', body: JSON.stringify({ userId, clientId: `${userId}:${tempId}`, exerciseId: exercise.id, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) }) });
+      // Set đã lưu xong; tuỳ chọn của bài lưu lỗi thì cũng không được làm set hiện thành chưa tập
+      void saveWeightPreference({ defaultReps: set.reps, defaultWeightKg: logWeightKg, weightMode, logTemplate, metricSchema, inputOptions }).catch((error) => console.warn('Save exercise preference failed', error));
+      if (weightMode === 'MANUAL') void saveManualSet(set.setIndex, manualUnit === 'lb' ? { manualWeightLb: Number(kgToLb(logWeightKg).toFixed(1)) } : { manualWeightKg: logWeightKg }).catch(() => {});
     } catch (error) {
-      if (error?.code !== 'SESSION_REPLACED' && await checkServerAvailable(1000)) throw error;
-      const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      // Server trả lỗi thật thì báo; rớt mạng/quá giờ thì xếp hàng (trùng clientId nên không sợ ghi hai lần)
+      if (error?.status && error?.code !== 'SESSION_REPLACED') {
+        savingSetRef.current = false;
+        dialog.alert(error.message);
+        return;
+      }
       addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
       result = { id: tempId };
     }
+    savingSetRef.current = 'saved';
+    lastTickRef.current = { setIndex: set.setIndex, at: Date.now() };
     setSets((old) => old.map((item) => item.setIndex === set.setIndex ? { ...item, id: result.id, weightKg: logWeightKg, weightUnit, done: true } : item));
     setData((current) => current ? {
       ...current,
@@ -8094,9 +8275,26 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       // isLastRound + isLastExercise → ở lại, user tự nhấn End
     }
   };
-  const saveNote = async (value) => {
+  // Gõ xong mới lưu (không gọi server theo từng phím); rời ô nhập thì lưu ngay
+  const saveNote = (value) => {
     setNote(value);
-    await api(`/api/exercises/${exercise.id}/note`, { method: 'PUT', body: JSON.stringify({ userId, note: value }) });
+    clearTimeout(noteTimerRef.current?.id);
+    const exerciseId = exercise.id;
+    const run = () => {
+      clearTimeout(noteTimerRef.current?.id);
+      noteTimerRef.current = null;
+      api(`/api/exercises/${exerciseId}/note`, { method: 'PUT', body: JSON.stringify({ userId, note: value }) }).catch((error) => console.warn('Save note failed', error));
+    };
+    noteTimerRef.current = { id: setTimeout(run, 700), run };
+  };
+  const flushNote = () => noteTimerRef.current?.run();
+  const saveProgressRule = async (patch) => {
+    if (patch.targetReps) setTargetReps(patch.targetReps);
+    if (patch.loadDirection) setLoadDirection(patch.loadDirection);
+    try {
+      await saveWeightPreference(patch);
+      setSetsReloadKey((key) => key + 1);
+    } catch (error) { console.warn('Save progress rule failed', error); }
   };
   const complete = async () => {
     const hasCompletedSet = data.exercises?.some((item) => {
@@ -8120,15 +8318,26 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       return;
     }
     // Flush offline queue trước khi complete để không mất set nào
+    flushNote();
     await flushOfflineQueue(userId).catch(() => {});
+    const sessionId = realSessionId(workout.sessionId);
     let result = null;
+    // Còn set của buổi này chưa gửi được thì "kết thúc" phải xếp sau chúng, nếu không server thấy buổi trống và xoá
+    const stillQueued = isLocalSessionId(sessionId) || getOfflineQueue(userId).some((entry) => entry.type === 'log' && Number(entry.sessionId) === Number(sessionId));
     try {
-      result = await api(`/api/sessions/${workout.sessionId}/complete`, { method: 'POST', body: JSON.stringify({ userId }) });
+      if (stillQueued) throw Object.assign(new Error('Pending sets'), { queued: true });
+      result = await api(`/api/sessions/${sessionId}/complete`, { method: 'POST', body: JSON.stringify({ userId }) });
     } catch (error) {
-      if (error?.code !== 'SESSION_REPLACED' && await checkServerAvailable(1000)) throw error;
-      const summaryRow = buildOptimisticCompleteRow(userId, workout.sessionId, data);
-      addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId, summaryRow });
-      optimisticCompleteSession(userId, workout.sessionId, data, summaryRow);
+      if (error?.status && error?.code !== 'SESSION_REPLACED') {
+        dialog.alert(error.message);
+        return;
+      }
+      const summaryRow = buildOptimisticCompleteRow(userId, sessionId, data);
+      addToOfflineQueue(userId, { type: 'complete', sessionId, summaryRow });
+      optimisticCompleteSession(userId, sessionId, data, summaryRow);
+      localStorage.removeItem(`familyGymWorkout:${userId}`);
+      onClose();
+      return;
     }
     localStorage.removeItem(`familyGymWorkout:${userId}`);
     if (result?.discarded) {
@@ -8137,7 +8346,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     }
     // Fetch detail cho summary card
     try {
-      const detail = await api(`/api/sessions/${workout.sessionId}/detail?userId=${userId}`);
+      const detail = await api(`/api/sessions/${sessionId}/detail?userId=${userId}`);
       setSummary({ detail, sessionName: data?.routine?.name || data?.group?.name || t('workout_session_title') });
     } catch {
       onClose();
@@ -8836,6 +9045,18 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
           </div>
           <ExerciseInstructions exercise={exercise} settings={settings} />
 
+          {templateHasWeight(logTemplate) && templateHasReps(logTemplate) && (
+            <ProgressRulePanel
+              exercise={exercise}
+              plan={loadPlan}
+              enabled={Boolean(settings?.progressive_overload)}
+              unit={defaultWeightUnit}
+              targetReps={targetReps}
+              direction={loadDirection}
+              onChange={saveProgressRule}
+            />
+          )}
+
           <div className="set-table">
             <div className="space-y-2">
               {sets.map((set) => {
@@ -8845,14 +9066,13 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
                 const lastDoneIndex = [...sets].filter((s) => s.done).sort((a, b) => b.setIndex - a.setIndex)[0]?.setIndex;
                 const lockedDone = set.done && set.setIndex !== lastDoneIndex;
                 const locked = lockedUndone || lockedDone;
-                const setPrimaryPrValue = setPrValue(set, logTemplate, settings);
                 const isPR = set.done && Boolean(
-                  (prStats?.primary && setBeatsPr(setPrimaryPrValue, prStats.primary)) ||
+                  (prStats?.primary && setBeatsPrItem(set, logTemplate, prStats.primary, settings)) ||
                   (normalizeTemplate(logTemplate) === 'running' && runningPaceBeatsBucketPr(set, prStats))
                 );
                 return (
                   <div key={set.setIndex} className={`set-card ${set.done ? 'done' : ''} ${isPR ? 'pr' : ''}`}>
-                    {isPR && <div className="pr-banner">🏆 Personal Record!</div>}
+                    {isPR && <div className="pr-banner">🏆 {t('workout_new_pr')}</div>}
                     <div className={`set-table-row ${set.done ? 'done' : ''}`}>
                       <div className="set-main-field">
                         <span className="set-cell-label">{t('detail_sets')}</span>
@@ -8917,7 +9137,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
 
           <div className="rounded-xl border border-slate-200 bg-white p-3">
             <label className="label">{t('workout_note_label')}</label>
-            <textarea className="input min-h-24" value={note} onChange={(e) => saveNote(e.target.value)} placeholder={t('workout_note_placeholder')} />
+            <textarea className="input min-h-24" value={note} onChange={(e) => saveNote(e.target.value)} onBlur={flushNote} placeholder={t('workout_note_placeholder')} />
           </div>
 
           <button className="primary" onClick={complete}>{t('workout_end_btn')}</button>
@@ -9982,6 +10202,7 @@ function Analytics({ userId, settings }) {
       label: formatDate(row.day, settings, { day: '2-digit', month: '2-digit' }),
       display_weight: displayWeight(row.max_weight, exerciseChartUnit)
     }));
+  const chartAssisted = selectedExerciseRawRows.some((row) => row.assisted);
   const sessionChartRows = filterByRange(analytics.sessionRows, 'completed_at', rangeKey)
     .filter((row) => !selectedRoutineName || row.name === selectedRoutineName)
     .map((row) => ({ ...row, ts: parseServerDate(row.completed_at)?.getTime(), label: formatDateTime(row.completed_at, settings, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }));
@@ -10080,12 +10301,16 @@ function Analytics({ userId, settings }) {
             <ExerciseProgressPicker exercises={analytics.exercises} value={selectedExerciseId} onChange={setSelectedExerciseId} />
             {exerciseChartRows.length ? (() => {
               // Tính PR theo thời gian (running max)
-              let runningMax = 0;
-              const rowsWithPR = exerciseChartRows.map((row) => {
-                const isPR = row.display_weight > runningMax;
-                if (isPR) runningMax = row.display_weight;
-                return { ...row, isPR };
-              });
+              // Xét trên toàn bộ lịch sử, không chỉ khoảng đang xem; ngày đầu tiên là mốc, chưa phải kỷ lục
+              const prDays = new Set();
+              let best = null;
+              for (const row of (analytics.exerciseRows || []).filter((item) => item.exercise_id === selectedExerciseId)) {
+                const value = Number(row.max_weight || 0);
+                const better = best === null || (chartAssisted ? value < best : value > best);
+                if (better && best !== null) prDays.add(row.day);
+                if (better) best = value;
+              }
+              const rowsWithPR = exerciseChartRows.map((row) => ({ ...row, isPR: prDays.has(row.day) }));
               const PRDot = (props) => {
                 const { cx, cy, payload } = props;
                 if (!payload?.isPR) return <circle key={`dot-${cx}-${cy}`} cx={cx} cy={cy} r={4} fill="#2563eb" stroke="none" />;
@@ -10101,7 +10326,7 @@ function Analytics({ userId, settings }) {
                 {/* Max weight chart */}
                 <div>
                   <div className="mb-1 flex items-center gap-2">
-                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">{t('analytics_max_weight')} ({exerciseChartUnit})</p>
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wide">{chartAssisted ? t('analytics_assist') : t('analytics_max_weight')} ({exerciseChartUnit})</p>
                     <span className="flex items-center gap-1 text-[10px] font-bold text-amber-600"><span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-white text-[8px]">P</span> PR</span>
                   </div>
                   <ResponsiveContainer width="100%" height={200}>
@@ -10109,7 +10334,7 @@ function Analytics({ userId, settings }) {
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                       <XAxis dataKey="ts" type="number" domain={chartDomain} stroke="#94a3b8" tick={{ fontSize: 11 }} tickFormatter={(v) => formatDate(v, settings, { day: '2-digit', month: '2-digit' })} />
                       <YAxis stroke="#94a3b8" tick={{ fontSize: 11 }} />
-                      <Tooltip labelFormatter={(v) => formatDate(v, settings, { day: '2-digit', month: '2-digit' })} formatter={(v, n, p) => [`${v} ${exerciseChartUnit}${p.payload?.isPR ? ' 🏆 PR' : ''}`, 'Max']} />
+                      <Tooltip labelFormatter={(v) => formatDate(v, settings, { day: '2-digit', month: '2-digit' })} formatter={(v, n, p) => [`${v} ${exerciseChartUnit}${p.payload?.isPR ? ' 🏆 PR' : ''}`, chartAssisted ? t('analytics_assist') : 'Max']} />
                       <Line type="monotone" dataKey="display_weight" stroke="#2563eb" strokeWidth={2.5} dot={<PRDot />} activeDot={{ r: 7 }} />
                     </LineChart>
                   </ResponsiveContainer>
@@ -10140,7 +10365,7 @@ function Analytics({ userId, settings }) {
                     <p className="text-xs text-slate-500">total sets</p>
                   </div>
                   <div className="rounded-lg bg-slate-50 p-2">
-                    <p className="text-lg font-black">{Math.max(...exerciseChartRows.map(r => Number(r.display_weight||0)))}</p>
+                    <p className="text-lg font-black">{(chartAssisted ? Math.min : Math.max)(...exerciseChartRows.map(r => Number(r.display_weight||0)))}</p>
                     <p className="text-xs text-slate-500">best {exerciseChartUnit}</p>
                   </div>
                   <div className="rounded-lg bg-slate-50 p-2">
@@ -10293,6 +10518,7 @@ function SettingsPage({ userId, boot, onChanged }) {
   const [notifyRestDone, setNotifyRestDone] = useState(settings.notify_rest_done === undefined ? true : Boolean(settings.notify_rest_done));
   const [countdown3s, setCountdown3s] = useState(Boolean(settings.countdown_3s));
   const [autoNextSet, setAutoNextSet] = useState(Boolean(settings.auto_next_set));
+  const [keepScreenAwake, setKeepScreenAwake] = useState(Boolean(settings.keep_screen_awake));
   const [notifyWorkout, setNotifyWorkout] = useState(Boolean(settings.notify_workout));
   const [notifyWorkoutTime, setNotifyWorkoutTime] = useState(settings.notify_workout_time || '18:30');
   const [notifyMissedWorkout, setNotifyMissedWorkout] = useState(Boolean(settings.notify_missed_workout));
@@ -10356,7 +10582,7 @@ function SettingsPage({ userId, boot, onChanged }) {
     weightStepsLb: parseWeightSteps(settings.weight_steps_lb, defaultLbOptions, 'lb'),
     soundRestDone: Boolean(settings.sound_rest_done), vibrateRestDone: Boolean(settings.vibrate_rest_done),
     notifyRestDone: settings.notify_rest_done === undefined ? true : Boolean(settings.notify_rest_done),
-    countdown3s: Boolean(settings.countdown_3s), autoNextSet: Boolean(settings.auto_next_set),
+    countdown3s: Boolean(settings.countdown_3s), autoNextSet: Boolean(settings.auto_next_set), keepScreenAwake: Boolean(settings.keep_screen_awake),
     weeklyResetDay: Number(settings.weekly_reset_day ?? 0),
   });
   const dirtyCount = useMemo(() => {
@@ -10372,13 +10598,13 @@ function SettingsPage({ userId, boot, onChanged }) {
       JSON.stringify(weightStepsLb) !== JSON.stringify(init.weightStepsLb),
       soundRestDone !== init.soundRestDone, vibrateRestDone !== init.vibrateRestDone,
       notifyRestDone !== init.notifyRestDone,
-      countdown3s !== init.countdown3s, autoNextSet !== init.autoNextSet,
+      countdown3s !== init.countdown3s, autoNextSet !== init.autoNextSet, keepScreenAwake !== init.keepScreenAwake,
       avatarPreview !== (boot.activeUser.avatar || ''),
       weeklyResetDay !== init.weeklyResetDay,
     ].filter(Boolean).length;
   }, [name, password, timezone, locale, heightCm, defaultWeightUnit, gender, birthDate,
       clockFormat, restSeconds, defaultSets, defaultReps, progressiveOverload, soundRestDone,
-      vibrateRestDone, notifyRestDone, countdown3s, autoNextSet, avatarPreview, weightStepsKg, weightStepsLb,
+      vibrateRestDone, notifyRestDone, countdown3s, autoNextSet, keepScreenAwake, avatarPreview, weightStepsKg, weightStepsLb,
       weeklyResetDay]);
   const timezoneChoices = useMemo(timezoneSelectOptions, []);
   const addUser = async () => {
@@ -10440,6 +10666,7 @@ function SettingsPage({ userId, boot, onChanged }) {
           notifyRestDone,
           countdown3s,
           autoNextSet,
+          keepScreenAwake,
           notifyWorkout,
           notifyWorkoutTime,
           notifyMissedWorkout,
@@ -10564,6 +10791,7 @@ function SettingsPage({ userId, boot, onChanged }) {
         <SwitchSetting label={t('settings_notify_rest_done_label')} checked={notifyRestDone} onChange={setNotifyRestDone} />
         <SwitchSetting label={t('settings_countdown_label')} checked={countdown3s} onChange={setCountdown3s} />
         <SwitchSetting label={t('settings_auto_next_label')} checked={autoNextSet} onChange={setAutoNextSet} />
+        <SwitchSetting label={t('settings_keep_awake_label')} checked={keepScreenAwake} onChange={setKeepScreenAwake} />
       </SettingsGroup>
 
       <SettingsGroup title={t('settings_notify_section')}>

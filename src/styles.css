@@ -784,7 +784,9 @@ button:disabled {
 
 .body-weight-panel {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 4.5rem 3rem;
+  grid-template-columns: minmax(0, 1fr) 4.5rem;
+  grid-auto-flow: column;
+  grid-auto-columns: 3rem;
   align-items: end;
   gap: 0.5rem;
 }

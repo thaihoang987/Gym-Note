@@ -45,7 +45,8 @@ export function discardFailedEntries(queue) {
 export function retryFailedEntries(queue, opId) {
   return queue.map((entry) => (
     (opId ? entry.opId === opId : entry.syncStatus === 'failed')
-      ? { ...entry, syncStatus: 'pending', attempts: 0, lastError: undefined }
+      // opId mới: server nhớ phản hồi lỗi theo opId, giữ opId cũ thì thử lại vẫn nhận đúng lỗi cũ
+      ? { ...entry, opId: globalThis.crypto?.randomUUID?.() || `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`, syncStatus: 'pending', attempts: 0, lastError: undefined }
       : entry
   ));
 }

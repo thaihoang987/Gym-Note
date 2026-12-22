@@ -520,8 +520,17 @@ export function migrate() {
   if (!hasColumn('body_weight_logs', 'source_composition_id')) {
     db.exec('ALTER TABLE body_weight_logs ADD COLUMN source_composition_id INTEGER REFERENCES body_composition_logs(id) ON DELETE SET NULL');
   }
-  db.prepare('UPDATE user_settings SET rest_seconds = 60 WHERE rest_seconds = 90').run();
-  db.prepare('UPDATE user_settings SET auto_next_set = 1 WHERE auto_next_set = 0').run();
+  // Buổi tập offline được gửi lên muộn: started_at là giờ tập thật, synced_at là lúc server nhận
+  if (!hasColumn('workout_sessions', 'synced_at')) {
+    db.exec('ALTER TABLE workout_sessions ADD COLUMN synced_at TEXT');
+  }
+  // Mục tiêu reps và chiều tiến bộ của từng bài (xem shared/progress.js)
+  if (!hasColumn('exercise_notes', 'target_reps')) {
+    db.exec('ALTER TABLE exercise_notes ADD COLUMN target_reps INTEGER');
+  }
+  if (!hasColumn('exercise_notes', 'load_direction')) {
+    db.exec("ALTER TABLE exercise_notes ADD COLUMN load_direction TEXT NOT NULL DEFAULT 'auto'");
+  }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)');
 
   const userCount = db.prepare('SELECT COUNT(*) AS total FROM users').get().total;

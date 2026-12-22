@@ -3670,6 +3670,46 @@ const workoutMetricTranslations = {
   }
 };
 
+// Luật tiến bộ (shared/progress.js). Ngôn ngữ chưa có ở đây tự dùng bản tiếng Anh.
+const progressTranslations = {
+  'en-US': {
+    progress_improved: 'Improved', progress_same: 'Same as last time', progress_declined: 'Below last time', progress_first: 'First time, nothing to compare yet',
+    progress_assist: (kg) => `lowest assistance ${kg} kg`,
+    pr_assist: (weight, reps) => `Lowest assistance ${weight} × ${reps}`,
+    analytics_assist: 'Assistance (lower is better)',
+    workout_new_pr: 'New personal record!',
+    settings_keep_awake_label: 'Keep the screen on during a workout',
+    rule_increase: (reps, step) => `Every set reached ${reps} reps last time: +${step} today`,
+    rule_reduce: (reps, step) => `Every set reached ${reps} reps last time: ${step} less assistance today`,
+    rule_hold: (reps) => `Keep last time's weight until every set reaches ${reps} reps`,
+    rule_first: (reps) => `Goal: ${reps} reps on every set, then add weight`,
+    rule_first_assist: (reps) => `Goal: ${reps} reps on every set, then reduce assistance`,
+    rule_off: 'Weights follow last time. Turn on auto progressive overload in Settings to get suggestions',
+    rule_target_reps: 'Target reps', rule_direction: 'Progress means',
+    rule_auto: (label) => `Auto (${label.toLowerCase()})`, rule_up: 'More weight', rule_down: 'Less assistance'
+  },
+  'vi-VN': {
+    nav_home: 'Trang chủ', nav_start: 'Tập luyện',
+    progress_improved: 'Tiến bộ', progress_same: 'Bằng lần trước', progress_declined: 'Thấp hơn lần trước', progress_first: 'Lần đầu tập, chưa có gì để so',
+    progress_assist: (kg) => `trợ lực thấp nhất ${kg} kg`,
+    pr_assist: (weight, reps) => `Trợ lực thấp nhất ${weight} × ${reps}`,
+    analytics_assist: 'Mức trợ lực (càng thấp càng tốt)',
+    workout_new_pr: 'Kỷ lục mới!',
+    settings_keep_awake_label: 'Giữ màn hình sáng khi đang tập',
+    rule_increase: (reps, step) => `Lần trước mọi set đều đủ ${reps} reps: hôm nay tăng ${step}`,
+    rule_reduce: (reps, step) => `Lần trước mọi set đều đủ ${reps} reps: hôm nay giảm ${step} trợ lực`,
+    rule_hold: (reps) => `Giữ mức lần trước tới khi mọi set đủ ${reps} reps`,
+    rule_first: (reps) => `Mục tiêu: mọi set đủ ${reps} reps rồi tăng tạ`,
+    rule_first_assist: (reps) => `Mục tiêu: mọi set đủ ${reps} reps rồi giảm trợ lực`,
+    rule_off: 'Mức tạ lấy theo lần trước. Bật "Tự động tăng tạ" trong Cài đặt để được gợi ý',
+    rule_target_reps: 'Số reps mục tiêu', rule_direction: 'Tiến bộ là',
+    rule_auto: (label) => `Tự nhận (${label.toLowerCase()})`, rule_up: 'Tăng tạ', rule_down: 'Giảm trợ lực'
+  }
+};
+for (const [locale, dict] of Object.entries(progressTranslations)) {
+  Object.assign(translations[locale], dict);
+}
+
 for (const [locale, dict] of Object.entries(workoutMetricTranslations)) {
   Object.assign(translations[locale] || translations['en-US'], dict);
 }

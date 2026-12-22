@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { authVersion, dataDir, db, getExerciseTranslation, hashPassword, importHasaneyldrmDataset, migrate, publicExercise, rootDir, uploadDir, verifyPassword } from './db.js';
 import { distanceBucket, normalizeLogTemplate, templateDefaultMetrics, templateHasReps, templateHasWeight, templatePrimaryChain } from '../shared/logTemplates.js';
+import { compareProgress, isAssistedExercise, normalizeLoadDirection } from '../shared/progress.js';
 import { BODY_COMPOSITION_METRIC_DEFS } from '../shared/bodyCompositionMetrics.js';
 import { ocrBodyCompositionImage } from './ocr.js';
 import { SCHEMA_VERSION, installClientRefResolver, installErrorCodes, installOpIdempotency, newClientRefStore, newSessionId, pruneAppliedOps } from './offlineSupport.js';
@@ -189,6 +190,34 @@ function reuseByClientId(req, res, kind, table, userId) {
   return true;
 }
 
+// Giờ do client gửi (thao tác làm khi offline, gửi lên sau). Trả về 'YYYY-MM-DD HH:MM:SS' UTC như
+// CURRENT_TIMESTAMP, hoặc null nếu không có/không hợp lệ/ở tương lai/quá cũ.
+function clientTime(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  const now = Date.now();
+  if (ms > now + 5 * 60 * 1000 || ms < now - 365 * 24 * 60 * 60 * 1000) return null;
+  return new Date(Math.min(ms, now)).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function ownedId(table, id, userId) {
+  const value = Number(id);
+  return value && one(`SELECT id FROM ${table} WHERE id = ? AND user_id = ?`, [value, userId]) ? value : null;
+}
+
+// Các bài mà số kg là mức trợ lực (JSON id, dùng với json_each để loại khỏi tổng khối lượng tạ)
+function assistedExerciseIds(userId) {
+  return all(`
+    SELECT DISTINCT e.id, e.name, en.load_direction
+    FROM workout_logs wl
+    JOIN exercises e ON e.id = wl.exercise_id
+    LEFT JOIN exercise_notes en ON en.user_id = wl.user_id AND en.exercise_id = wl.exercise_id
+    WHERE wl.user_id = ?
+  `, [userId]).filter((row) => isAssistedExercise(row, row.load_direction || 'auto')).map((row) => row.id);
+}
+const LOAD_VOLUME_SQL = 'CASE WHEN wl.exercise_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE wl.weight_kg * wl.reps END';
+
 function one(sql, params = []) {
   return db.prepare(sql).get(...params);
 }
@@ -342,7 +371,21 @@ function prBase(row, value, extra = {}) {
   };
 }
 
-function buildPrStats(rows = [], template = 'strength') {
+// Kỷ lục của bài trợ lực: mức trợ lực thấp nhất, bằng nhau thì nhiều reps hơn. 0 kg là hợp lệ (tự làm hoàn toàn).
+function assistPr(rows) {
+  let best = null;
+  for (const row of rows) {
+    const weightKg = Number(row.weight_kg || 0);
+    const reps = Number(row.reps || 0);
+    if (reps <= 0) continue;
+    if (!best || weightKg < best.value || (weightKg === best.value && reps > best.reps)) {
+      best = prBase(row, weightKg, { kind: 'assist', unit: row.weight_unit || 'kg', reps });
+    }
+  }
+  return best;
+}
+
+function buildPrStats(rows = [], template = 'strength', assisted = false) {
   const stats = { template: {}, metrics: {}, metricOneRm: null, paceByDistance: {} };
   for (const raw of rows) {
     const row = logRow(raw);
@@ -390,6 +433,10 @@ function buildPrStats(rows = [], template = 'strength') {
   }
 
   stats.primary = null;
+  if (assisted && templateHasWeight(template)) {
+    stats.primary = assistPr(rows);
+    return stats;
+  }
   for (const kind of templatePrimaryChain(template)) {
     const value = kind.startsWith('metrics:') ? stats.metrics[kind.slice('metrics:'.length)] : stats.template[kind];
     if (value) { stats.primary = value; break; }
@@ -589,6 +636,9 @@ function readExportTables(userId) {
     `, [userId]),
     exerciseNotes: all('SELECT * FROM exercise_notes WHERE user_id = ? ORDER BY exercise_id', [userId]),
     bodyWeights: all('SELECT * FROM body_weight_logs WHERE user_id = ? ORDER BY logged_at', [userId]),
+    bodyCompositions: all('SELECT * FROM body_composition_logs WHERE user_id = ? ORDER BY logged_at', [userId]),
+    bodyMetricRanges: all('SELECT * FROM body_metric_ranges WHERE user_id = ?', [userId]),
+    manualSets: all('SELECT * FROM exercise_set_manual WHERE user_id = ? ORDER BY exercise_id, set_index', [userId]),
     uploads: readUserUploadedFiles(userId)
   };
 }
@@ -669,6 +719,10 @@ function readUserUploadedFiles(userId) {
     const gifPath = uploadedPathFromUrl(exercise.gif_path);
     if (imagePath) paths.add(imagePath);
     if (gifPath) paths.add(gifPath);
+  }
+  for (const row of all('SELECT photo_path FROM body_composition_logs WHERE user_id = ? AND photo_path IS NOT NULL', [userId])) {
+    const photoPath = uploadedPathFromUrl(row.photo_path);
+    if (photoPath) paths.add(photoPath);
   }
   return [...paths].map(readUploadFileByRelativePath).filter(Boolean);
 }
@@ -1045,6 +1099,7 @@ function getWeeklyWindow(userId) {
 
 function getWeeklyStats(userId) {
   const week = getWeeklyWindow(userId);
+  const assistedIds = JSON.stringify(assistedExerciseIds(userId));
   const rows = all(`
     SELECT
       ws.id,
@@ -1060,7 +1115,7 @@ function getWeeklyStats(userId) {
       COUNT(wl.id) AS sets,
       COUNT(DISTINCT wl.exercise_id) AS exercises,
       COALESCE(SUM(wl.reps), 0) AS reps,
-      COALESCE(SUM(wl.weight_kg * wl.reps), 0) AS volume,
+      COALESCE(SUM(${LOAD_VOLUME_SQL}), 0) AS volume,
       (
         SELECT COALESCE(e.gif_path, e.image_path)
         FROM workout_logs wl2
@@ -1078,7 +1133,7 @@ function getWeeklyStats(userId) {
       AND ws.completed_at < ?
     GROUP BY ws.id
     ORDER BY ws.completed_at DESC
-  `, [userId, sqlBoundary(week.weekStartIso), sqlBoundary(week.weekEndIso)]).map((row) => ({
+  `, [assistedIds, userId, sqlBoundary(week.weekStartIso), sqlBoundary(week.weekEndIso)]).map((row) => ({
     ...row,
     imageUrl: assetUrl(row.image_path),
     duration_minutes: formatMinutes(row.duration_seconds)
@@ -1118,14 +1173,14 @@ function getWeeklyStats(userId) {
         COALESCE(e.gif_path, e.image_path) AS image_path,
         COUNT(wl.id) AS total_sets,
         COALESCE(SUM(wl.reps), 0) AS total_reps,
-        COALESCE(SUM(wl.weight_kg * wl.reps), 0) AS volume_kg,
+        COALESCE(SUM(${LOAD_VOLUME_SQL}), 0) AS volume_kg,
         COALESCE(MAX(wl.weight_kg), 0) AS max_weight
       FROM workout_logs wl
       JOIN exercises e ON e.id = wl.exercise_id
       WHERE wl.session_id IN (${placeholders}) AND wl.user_id = ?
       GROUP BY e.id
       ORDER BY volume_kg DESC
-    `, [...item.sessionIds, userId]).map((r) => ({
+    `, [assistedIds, ...item.sessionIds, userId]).map((r) => ({
       id: r.id, name: r.name,
       target: r.target,
       muscleGroup: r.muscle_group,
@@ -1142,10 +1197,10 @@ function getWeeklyStats(userId) {
   }
 
   const byDay = Array.from({ length: 7 }, (_, index) => {
-    const date = new Date(week.weekStartIso);
-    date.setDate(date.getDate() + index);
-    const day = date.toISOString().slice(0, 10);
-    const dayRows = rows.filter((row) => String(row.completed_at || '').slice(0, 10) === day);
+    // completed_at lưu UTC: phải đổi sang ngày địa phương, nếu không buổi tập sáng sớm (UTC+7) rơi vào hôm trước
+    const [year, month, date] = week.weekStartIso.split('-').map(Number);
+    const day = localIsoDate(new Date(year, month - 1, date + index));
+    const dayRows = rows.filter((row) => row.completed_at && localIsoDate(new Date(`${row.completed_at.replace(' ', 'T')}Z`)) === day);
     return {
       day,
       sessions: dayRows.length,
@@ -1196,6 +1251,8 @@ function advanceRollingSchedule(userId) {
   }
 }
 
+// Buổi tập bị bỏ quên: đã sang ngày khác VÀ không ghi set nào trong 4 giờ gần đây (tập qua nửa đêm vẫn chạy tiếp).
+// Buổi tập offline đang được đồng bộ (synced_at mới) thì chưa đụng tới: các set của nó còn đang trên đường gửi lên.
 function cleanupStaleActiveSessions(userId) {
   const staleSessions = all(`
     SELECT ws.*, COUNT(wl.id) AS log_count, MAX(wl.completed_at) AS last_log_at
@@ -1204,7 +1261,9 @@ function cleanupStaleActiveSessions(userId) {
     WHERE ws.user_id = ?
       AND ws.status = 'ACTIVE'
       AND date(ws.started_at, 'localtime') < date('now', 'localtime')
+      AND (ws.synced_at IS NULL OR ws.synced_at < datetime('now', '-6 hours'))
     GROUP BY ws.id
+    HAVING MAX(ws.started_at, COALESCE(MAX(wl.completed_at), ws.started_at)) < datetime('now', '-4 hours')
     ORDER BY ws.started_at ASC
   `, [userId]);
 
@@ -1730,7 +1789,8 @@ app.delete('/api/groups/:id', (req, res) => {
 
 app.post('/api/groups/:id/exercises', (req, res) => {
   requireBody(['exerciseId'], req.body);
-  const groupId = Number(req.params.id);
+  const groupId = ownedId('custom_groups', req.params.id, getUserId(req));
+  if (!groupId) return res.status(404).json({ error: 'Group not found' });
   const nextOrder = one('SELECT COALESCE(MAX(order_index), 0) + 1 AS next_order FROM group_exercises WHERE group_id = ?', [groupId]).next_order;
   db.prepare('INSERT OR IGNORE INTO group_exercises (group_id, exercise_id, icon, order_index) VALUES (?, ?, ?, ?)').run(groupId, req.body.exerciseId, req.body.icon || '🏋️', nextOrder);
   res.status(201).json({ ok: true });
@@ -1814,7 +1874,7 @@ app.post('/api/routines', (req, res) => {
   const nextOrder = one('SELECT COALESCE(MAX(order_index), 0) + 1 AS next_order FROM routines WHERE user_id = ? AND id <> ?', [userId, result.lastInsertRowid]).next_order;
   db.prepare('UPDATE routines SET order_index = ? WHERE id = ? AND user_id = ?').run(nextOrder, result.lastInsertRowid, userId);
   const addGroup = db.prepare('INSERT OR IGNORE INTO routine_groups (routine_id, group_id, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?)');
-  (req.body.groupIds || []).forEach((groupId, index) => addGroup.run(result.lastInsertRowid, groupId, index + 1, 0, 1));
+  (req.body.groupIds || []).filter((groupId) => ownedId('custom_groups', groupId, userId)).forEach((groupId, index) => addGroup.run(result.lastInsertRowid, groupId, index + 1, 0, 1));
   if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'routines', result.lastInsertRowid);
   res.status(201).json(getRoutine(result.lastInsertRowid, userId));
 });
@@ -2066,8 +2126,10 @@ app.post('/api/sessions', (req, res) => {
   cleanupStaleActiveSessions(userId);
   const settings = one('SELECT * FROM user_settings WHERE user_id = ?', [userId]);
   const scheduleMode = ['FREE', 'FIXED'].includes(req.body.scheduleMode) ? req.body.scheduleMode : (settings.schedule_mode === 'FIXED' ? 'FIXED' : 'FREE');
-  const routineId = req.body.routineId ? Number(req.body.routineId) : null;
-  const groupId = req.body.groupId ? Number(req.body.groupId) : null;
+  // Lịch/nhóm đã bị xoá (hoặc của người khác): vẫn giữ buổi tập, chỉ bỏ liên kết
+  const routineId = ownedId('routines', req.body.routineId, userId);
+  const groupId = ownedId('custom_groups', req.body.groupId, userId);
+  const startedAt = clientTime(req.body.startedAt);
   const existing = routineId
     ? one(`
         SELECT id
@@ -2075,10 +2137,10 @@ app.post('/api/sessions', (req, res) => {
         WHERE user_id = ?
           AND status = 'ACTIVE'
           AND routine_id = ?
-          AND date(started_at, 'localtime') = date('now', 'localtime')
+          AND ABS(julianday(started_at) - julianday(COALESCE(?, 'now'))) < 0.5
         ORDER BY started_at DESC
         LIMIT 1
-      `, [userId, routineId])
+      `, [userId, routineId, startedAt])
     : groupId
       ? one(`
           SELECT id
@@ -2086,10 +2148,10 @@ app.post('/api/sessions', (req, res) => {
           WHERE user_id = ?
             AND status = 'ACTIVE'
             AND group_id = ?
-            AND date(started_at, 'localtime') = date('now', 'localtime')
+            AND ABS(julianday(started_at) - julianday(COALESCE(?, 'now'))) < 0.5
           ORDER BY started_at DESC
           LIMIT 1
-        `, [userId, groupId])
+        `, [userId, groupId, startedAt])
       : null;
   if (existing) {
     // Session đang chạy được dùng lại: clientId của lần tạo này cũng trỏ vào nó
@@ -2098,9 +2160,9 @@ app.post('/api/sessions', (req, res) => {
     return;
   }
   const result = db.prepare(`
-    INSERT INTO workout_sessions (user_id, routine_id, group_id, schedule_mode)
-    VALUES (?, ?, ?, ?)
-  `).run(userId, routineId, groupId, scheduleMode);
+    INSERT INTO workout_sessions (user_id, routine_id, group_id, schedule_mode, started_at, synced_at)
+    VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), CASE WHEN ? IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END)
+  `).run(userId, routineId, groupId, scheduleMode, startedAt, startedAt);
   if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'sessions', result.lastInsertRowid);
   res.status(201).json({ id: result.lastInsertRowid });
 });
@@ -2111,7 +2173,7 @@ app.get('/api/sessions/active', (req, res) => {
   const sessions = all(`
     SELECT *
     FROM workout_sessions
-    WHERE user_id = ? AND status = 'ACTIVE' AND date(started_at, 'localtime') = date('now', 'localtime')
+    WHERE user_id = ? AND status = 'ACTIVE'
     ORDER BY started_at DESC
   `, [userId]);
   if (!sessions.length) return res.json(null);
@@ -2176,10 +2238,14 @@ app.get('/api/sessions/:id/detail', (req, res) => {
       e.name,
       e.target,
       e.equipment,
+      e.category,
       e.image_path,
-      e.gif_path
+      e.gif_path,
+      en.log_template,
+      en.load_direction
     FROM workout_logs wl
     JOIN exercises e ON e.id = wl.exercise_id
+    LEFT JOIN exercise_notes en ON en.user_id = wl.user_id AND en.exercise_id = wl.exercise_id
     WHERE wl.session_id = ? AND wl.user_id = ?
     ORDER BY wl.completed_at, wl.exercise_id, wl.set_index
   `, [sessionId, userId]);
@@ -2194,12 +2260,21 @@ app.get('/api/sessions/:id/detail', (req, res) => {
         WHERE wl.user_id = ?
           AND wl.exercise_id = ?
           AND ws.status = 'COMPLETED'
-          AND ws.completed_at < ?
-        ORDER BY ws.completed_at DESC
+          AND ws.id <> ?
+          AND ws.completed_at <= ?
+        ORDER BY ws.completed_at DESC, ws.id DESC
         LIMIT 1
-      `, [userId, row.exercise_id, session.completed_at || session.started_at]);
+      `, [userId, row.exercise_id, sessionId, session.completed_at || session.started_at]);
+      const template = normalizeLogTemplate(row.log_template || 'strength');
+      const assisted = templateHasWeight(template) && isAssistedExercise(row, row.load_direction || 'auto');
+      const priorRows = all(`
+        SELECT wl.*
+        FROM workout_logs wl
+        JOIN workout_sessions ws ON ws.id = wl.session_id
+        WHERE wl.user_id = ? AND wl.exercise_id = ? AND ws.status = 'COMPLETED' AND ws.id <> ? AND ws.completed_at <= ?
+      `, [userId, row.exercise_id, sessionId, session.completed_at || session.started_at]);
       const previous = all(`
-        SELECT wl.id, wl.set_index, wl.weight_kg, wl.reps, wl.completed_at
+        SELECT wl.id, wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at
         FROM workout_logs wl
         WHERE wl.user_id = ?
           AND wl.exercise_id = ?
@@ -2209,7 +2284,9 @@ app.get('/api/sessions/:id/detail', (req, res) => {
         id: set.id,
         setIndex: set.set_index,
         weightKg: set.weight_kg,
+        weightUnit: set.weight_unit || 'kg',
         reps: set.reps,
+        metrics: normalizeMetrics(set.metrics_json || {}),
         completedAt: set.completed_at
       }));
       byExercise.set(row.exercise_id, {
@@ -2219,32 +2296,55 @@ app.get('/api/sessions/:id/detail', (req, res) => {
         equipment: row.equipment,
         imageUrl: assetUrl(row.image_path),
         gifUrl: assetUrl(row.gif_path),
+        logTemplate: template,
+        assisted,
+        priorPr: buildPrStats(priorRows, template, assisted).primary,
+        rows: [],
         sets: [],
         previous,
         previousCompletedAt: previousSession?.completed_at || null
       });
     }
+    byExercise.get(row.exercise_id).rows.push(row);
     byExercise.get(row.exercise_id).sets.push({
       id: row.id,
       setIndex: row.set_index,
       weightKg: row.weight_kg,
+      weightUnit: row.weight_unit || 'kg',
       reps: row.reps,
+      metrics: normalizeMetrics(row.metrics_json || {}),
       completedAt: row.completed_at
     });
   }
 
-  const exercises = Array.from(byExercise.values()).map((exercise) => {
-    const volume = Math.round(exercise.sets.reduce((sum, set) => sum + Number(set.weightKg || 0) * Number(set.reps || 0), 0) * 100) / 100;
-    const previousVolume = Math.round(exercise.previous.reduce((sum, set) => sum + Number(set.weightKg || 0) * Number(set.reps || 0), 0) * 100) / 100;
-    const maxWeight = Math.max(...exercise.sets.map((set) => Number(set.weightKg || 0)), 0);
-    const previousMaxWeight = Math.max(...exercise.previous.map((set) => Number(set.weightKg || 0)), 0);
-    return { ...exercise, volume, previousVolume, maxWeight, previousMaxWeight };
+  const exercises = Array.from(byExercise.values()).map(({ rows: exerciseRows, priorPr, ...exercise }) => {
+    // Bài trợ lực không có "khối lượng tạ"; mức tốt nhất của nó là trợ lực thấp nhất
+    const volumeOf = (sets) => (exercise.assisted ? 0 : Math.round(sets.reduce((sum, set) => sum + Number(set.weightKg || 0) * Number(set.reps || 0), 0) * 100) / 100);
+    const bestOf = (sets) => {
+      if (!sets.length) return 0;
+      const weights = sets.map((set) => Number(set.weightKg || 0));
+      return exercise.assisted ? Math.min(...weights) : Math.max(...weights);
+    };
+    const currentPr = buildPrStats(exerciseRows, exercise.logTemplate, exercise.assisted).primary;
+    const isPr = Boolean(priorPr && currentPr && priorPr.kind === currentPr.kind
+      && (['assist', 'pace'].includes(currentPr.kind) ? currentPr.value < priorPr.value : currentPr.value > priorPr.value));
+    return {
+      ...exercise,
+      volume: volumeOf(exercise.sets),
+      previousVolume: volumeOf(exercise.previous),
+      maxWeight: bestOf(exercise.sets),
+      previousMaxWeight: bestOf(exercise.previous),
+      progress: compareProgress({ template: exercise.logTemplate, assisted: exercise.assisted, sets: exercise.sets, previous: exercise.previous }),
+      isPr
+    };
   });
 
   const totalSets = exercises.reduce((sum, exercise) => sum + exercise.sets.length, 0);
   const totalVolume = exercises.reduce((sum, exercise) => sum + exercise.volume, 0);
   const previousTotalVolume = exercises.reduce((sum, exercise) => sum + exercise.previousVolume, 0);
-  const improvedCount = exercises.filter((exercise) => exercise.volume > exercise.previousVolume || exercise.maxWeight > exercise.previousMaxWeight).length;
+  // Bài tập lần đầu chưa có gì để so nên không tính vào tỉ lệ tiến bộ
+  const comparableCount = exercises.filter((exercise) => exercise.progress !== 'first').length;
+  const improvedCount = exercises.filter((exercise) => exercise.progress === 'improved').length;
   res.json({
     session: { ...session, duration_minutes: formatMinutes(session.duration_seconds) },
     exercises,
@@ -2253,8 +2353,9 @@ app.get('/api/sessions/:id/detail', (req, res) => {
       totalVolume,
       previousTotalVolume,
       improvedCount,
+      comparableCount,
       exerciseCount: exercises.length,
-      effectiveness: exercises.length ? Math.round((improvedCount / exercises.length) * 100) : 0
+      effectiveness: comparableCount ? Math.round((improvedCount / comparableCount) * 100) : 0
     }
   });
 });
@@ -2306,9 +2407,9 @@ app.post('/api/sessions/:id/logs', (req, res) => {
   }
   const setIndex = one('SELECT COALESCE(MAX(set_index), 0) + 1 AS next_set FROM workout_logs WHERE session_id = ? AND exercise_id = ?', [sessionId, req.body.exerciseId]).next_set;
   const result = db.prepare(`
-    INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, client_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(sessionId, userId, req.body.exerciseId, setIndex, Number(req.body.weightKg || 0), weightUnit, Number(req.body.reps || 0), JSON.stringify(metrics), clientId);
+    INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, client_id, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+  `).run(sessionId, userId, req.body.exerciseId, setIndex, Number(req.body.weightKg || 0), weightUnit, Number(req.body.reps || 0), JSON.stringify(metrics), clientId, clientTime(req.body.completedAt));
   if (req.body.isSuperset) {
     db.prepare('UPDATE workout_sessions SET used_superset = 1 WHERE id = ? AND user_id = ?').run(sessionId, userId);
   }
@@ -2344,12 +2445,6 @@ app.delete('/api/logs/:id', (req, res) => {
         UPDATE exercise_notes SET default_reps = ?, default_weight_kg = ?
         WHERE user_id = ? AND exercise_id = ?
       `).run(prevSet.reps, prevSet.weight_kg, userId, log.exercise_id);
-    } else {
-      // Không còn set nào trong bài này — clear default về null
-      db.prepare(`
-        UPDATE exercise_notes SET default_reps = NULL, default_weight_kg = NULL
-        WHERE user_id = ? AND exercise_id = ?
-      `).run(userId, log.exercise_id);
     }
   })();
 
@@ -2391,10 +2486,8 @@ app.patch('/api/logs/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
-  const userId = getUserId(req);
-  const sessionId = Number(req.params.id);
-  const exerciseId = req.params.exerciseId;
+// Dữ liệu màn hình ghi set của một bài: set của buổi này, buổi trước, kỷ lục và tuỳ chọn của bài
+function exerciseSetsPayload(userId, sessionId, exerciseId) {
   const current = all(`
     SELECT id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at
     FROM workout_logs
@@ -2420,7 +2513,9 @@ app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
       )
     ORDER BY wl.set_index
   `, [userId, exerciseId, sessionId, sessionId]);
-  const preference = one('SELECT note, target_sets, weight_mode, manual_weight_kg, manual_weight_lb, manual_unit, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, default_duration_unit, default_distance_unit FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, exerciseId]);
+  const preference = one('SELECT note, target_sets, weight_mode, manual_weight_kg, manual_weight_lb, manual_unit, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, default_duration_unit, default_distance_unit, target_reps, load_direction FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, exerciseId]);
+  const loadDirection = normalizeLoadDirection(preference?.load_direction);
+  const assisted = isAssistedExercise(one('SELECT name FROM exercises WHERE id = ?', [exerciseId]), loadDirection);
   const manualSetRows = all('SELECT set_index, manual_weight_kg, manual_weight_lb FROM exercise_set_manual WHERE user_id = ? AND exercise_id = ? ORDER BY set_index', [userId, exerciseId]);
   const manualSets = manualSetRows.map((row) => ({ setIndex: row.set_index, manualWeightKg: row.manual_weight_kg ?? null, manualWeightLb: row.manual_weight_lb ?? null }));
   const settings = one('SELECT default_sets, default_reps FROM user_settings WHERE user_id = ?', [userId]) || {};
@@ -2434,11 +2529,11 @@ app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
     ORDER BY wl.completed_at, wl.id
   `, [userId, exerciseId]);
   const prStats = {
-    ...buildPrStats(completedRows, normalizeLogTemplate(preference?.log_template || 'strength')),
+    ...buildPrStats(completedRows, normalizeLogTemplate(preference?.log_template || 'strength'), assisted),
     exerciseId
   };
   // All-time PR (legacy field): reuses the one-rep-max already derived above, no extra query needed.
-  const allTimePR = Number(prStats.template?.oneRm?.value || 0);
+  const allTimePR = assisted ? 0 : Number(prStats.template?.oneRm?.value || 0);
   const inputOptions = normalizeInputOptions(preference?.input_options_json || '{}', {
     template: {
       weightMode: preference?.weight_mode || 'KG',
@@ -2448,7 +2543,7 @@ app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
     }
   });
 
-  res.json({
+  return {
     exerciseId,
     current: current.map(logRow),
     previous: previous.map(logRow),
@@ -2457,6 +2552,9 @@ app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
     note: preference?.note || '',
     targetSets: preference?.target_sets || settings.default_sets || 3,
     defaultReps: preference?.default_reps || settings.default_reps || 12,
+    targetReps: preference?.target_reps || settings.default_reps || 12,
+    loadDirection,
+    assisted,
     defaultWeightKg: preference?.default_weight_kg ?? null,
     weightMode: preference?.weight_mode || 'KG',
     manualWeightKg: preference?.manual_weight_kg ?? null,
@@ -2468,7 +2566,24 @@ app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
     defaultDurationUnit: ['sec', 'min'].includes(preference?.default_duration_unit) ? preference.default_duration_unit : 'sec',
     defaultDistanceUnit: ['km', 'mile', 'm'].includes(preference?.default_distance_unit) ? preference.default_distance_unit : 'km',
     manualSets
-  });
+  };
+}
+
+app.get('/api/sessions/:id/exercises/:exerciseId/sets', (req, res) => {
+  res.json(exerciseSetsPayload(getUserId(req), Number(req.params.id), req.params.exerciseId));
+});
+
+// Tải sẵn cho buổi tập tạo khi offline: mọi bài trong các nhóm của người dùng, chưa gắn với buổi nào
+app.get('/api/offline-sets', (req, res) => {
+  const userId = getUserId(req);
+  const ids = all(`
+    SELECT DISTINCT ge.exercise_id AS id
+    FROM group_exercises ge
+    JOIN custom_groups cg ON cg.id = ge.group_id
+    WHERE cg.user_id = ?
+    LIMIT 200
+  `, [userId]).map((row) => row.id);
+  res.json(Object.fromEntries(ids.map((id) => [id, exerciseSetsPayload(userId, 0, id)])));
 });
 
 app.put('/api/exercises/:id/manual-set', (req, res) => {
@@ -2509,7 +2624,11 @@ app.put('/api/exercises/:id/note', (req, res) => {
 
 app.put('/api/exercises/:id/preferences', (req, res) => {
   const userId = getUserId(req);
-  const previous = one('SELECT note, target_sets, weight_mode, manual_weight_kg, manual_weight_lb, manual_unit, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, default_duration_unit, default_distance_unit FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, req.params.id]) || {};
+  const previous = one('SELECT note, target_sets, weight_mode, manual_weight_kg, manual_weight_lb, manual_unit, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, default_duration_unit, default_distance_unit, target_reps, load_direction FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, req.params.id]) || {};
+  const targetReps = req.body.targetReps === undefined
+    ? (previous.target_reps ?? null)
+    : (Number(req.body.targetReps) > 0 ? Math.min(100, Math.round(Number(req.body.targetReps))) : null);
+  const loadDirection = normalizeLoadDirection(req.body.loadDirection === undefined ? previous.load_direction : req.body.loadDirection);
   const targetSets = req.body.targetSets === undefined ? Number(previous.target_sets || 3) : Math.max(1, Math.min(20, Number(req.body.targetSets || 3)));
   const requestedMode = String(req.body.weightMode || previous.weight_mode || 'KG').toUpperCase();
   const weightMode = ['KG', 'LB', 'MANUAL'].includes(requestedMode) ? requestedMode : 'KG';
@@ -2547,8 +2666,8 @@ app.put('/api/exercises/:id/preferences', (req, res) => {
       template: { weightMode, manualUnit, durationUnit: defaultDurationUnit, distanceUnit: defaultDistanceUnit }
     });
   db.prepare(`
-    INSERT INTO exercise_notes (user_id, exercise_id, note, target_sets, weight_mode, manual_weight_kg, manual_weight_lb, manual_unit, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, default_duration_unit, default_distance_unit, updated_at)
-    VALUES (?, ?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    INSERT INTO exercise_notes (user_id, exercise_id, note, target_sets, weight_mode, manual_weight_kg, manual_weight_lb, manual_unit, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, default_duration_unit, default_distance_unit, target_reps, load_direction, updated_at)
+    VALUES (?, ?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(user_id, exercise_id) DO UPDATE SET
       target_sets = excluded.target_sets,
       weight_mode = excluded.weight_mode,
@@ -2562,9 +2681,11 @@ app.put('/api/exercises/:id/preferences', (req, res) => {
       input_options_json = excluded.input_options_json,
       default_duration_unit = excluded.default_duration_unit,
       default_distance_unit = excluded.default_distance_unit,
+      target_reps = excluded.target_reps,
+      load_direction = excluded.load_direction,
       updated_at = CURRENT_TIMESTAMP
-  `).run(userId, req.params.id, previous.note || '', targetSets, weightMode, manualWeightKg, manualWeightLb, manualUnit, defaultReps, defaultWeightKg, logTemplate, JSON.stringify(metricSchema), JSON.stringify(inputOptions), defaultDurationUnit, defaultDistanceUnit);
-  res.json({ ok: true, targetSets, weightMode, manualWeightKg, manualWeightLb, manualUnit, defaultReps, defaultWeightKg, logTemplate, metricSchema, inputOptions, defaultDurationUnit, defaultDistanceUnit });
+  `).run(userId, req.params.id, previous.note || '', targetSets, weightMode, manualWeightKg, manualWeightLb, manualUnit, defaultReps, defaultWeightKg, logTemplate, JSON.stringify(metricSchema), JSON.stringify(inputOptions), defaultDurationUnit, defaultDistanceUnit, targetReps, loadDirection);
+  res.json({ ok: true, targetReps, loadDirection, targetSets, weightMode, manualWeightKg, manualWeightLb, manualUnit, defaultReps, defaultWeightKg, logTemplate, metricSchema, inputOptions, defaultDurationUnit, defaultDistanceUnit });
 });
 
 app.get('/api/exercises/:id/last-log', (req, res) => {
@@ -2591,7 +2712,7 @@ app.post('/api/sessions/:id/complete', (req, res) => {
   }
 
   const tx = db.transaction(() => {
-    db.prepare("UPDATE workout_sessions SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(session.id);
+    db.prepare("UPDATE workout_sessions SET status = 'COMPLETED', completed_at = MAX(started_at, COALESCE(?, CURRENT_TIMESTAMP)) WHERE id = ?").run(clientTime(req.body?.completedAt), session.id);
     // Weekly Goal mode: không advance, đếm theo completed_at trong tuần
   });
   tx();
@@ -2601,12 +2722,16 @@ app.post('/api/sessions/:id/complete', (req, res) => {
 app.get('/api/analytics', (req, res) => {
   const userId = getUserId(req);
   cleanupStaleActiveSessions(userId);
+  const assistedList = assistedExerciseIds(userId);
+  const assistedSet = new Set(assistedList);
+  const assistedIds = JSON.stringify(assistedList);
   const exerciseRows = all(`
     SELECT
       e.name,
       l.exercise_id,
       date(l.completed_at, 'localtime') AS day,
       MAX(l.weight_kg) AS max_weight,
+      MIN(CASE WHEN l.reps > 0 THEN l.weight_kg END) AS min_weight,
       GROUP_CONCAT(DISTINCT COALESCE(l.weight_unit, 'kg')) AS weight_units,
       SUM(l.weight_kg * l.reps) AS volume,
       COUNT(*) AS sets,
@@ -2616,7 +2741,9 @@ app.get('/api/analytics', (req, res) => {
     WHERE l.user_id = ?
     GROUP BY l.exercise_id, date(l.completed_at, 'localtime')
     ORDER BY day ASC, e.name ASC
-  `, [userId]);
+  `, [userId]).map(({ min_weight: minWeight, ...row }) => (assistedSet.has(row.exercise_id)
+    ? { ...row, assisted: true, max_weight: minWeight ?? row.max_weight, volume: 0 }
+    : row));
   const sessionRows = all(`
     SELECT
       ws.id,
@@ -2627,7 +2754,7 @@ app.get('/api/analytics', (req, res) => {
         COUNT(wl.id) AS sets,
         COALESCE(SUM(wl.reps), 0) AS reps,
         COALESCE(MAX(wl.weight_kg), 0) AS max_weight,
-        COALESCE(SUM(wl.weight_kg * wl.reps), 0) AS volume
+        COALESCE(SUM(${LOAD_VOLUME_SQL}), 0) AS volume
     FROM workout_sessions ws
     LEFT JOIN routines r ON r.id = ws.routine_id
     LEFT JOIN custom_groups cg ON cg.id = ws.group_id
@@ -2635,7 +2762,7 @@ app.get('/api/analytics', (req, res) => {
     WHERE ws.user_id = ? AND ws.status = 'COMPLETED'
     GROUP BY ws.id
     ORDER BY ws.completed_at ASC
-  `, [userId]).map((row) => ({
+  `, [assistedIds, userId]).map((row) => ({
     ...row,
     duration_minutes: formatMinutes(row.duration_seconds)
   }));
@@ -2682,7 +2809,7 @@ app.post('/api/body-weight', (req, res) => {
   const userId = getUserId(req);
   requireBody(['weight', 'unit'], req.body);
   if (reuseByClientId(req, res, 'bodyweight', 'body_weight_logs', userId)) return;
-  const result = db.prepare('INSERT INTO body_weight_logs (user_id, weight, unit) VALUES (?, ?, ?)').run(userId, Number(req.body.weight), req.body.unit);
+  const result = db.prepare('INSERT INTO body_weight_logs (user_id, weight, unit, logged_at) VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))').run(userId, Number(req.body.weight), req.body.unit, clientTime(req.body.loggedAt));
   if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'bodyweight', result.lastInsertRowid);
   res.status(201).json({ id: result.lastInsertRowid });
 });
@@ -2807,8 +2934,6 @@ function importBackupData(userId, backup) {
   }
   // Bỏ qua data.user (tên/avatar/pass) — giữ nguyên thông tin user hiện tại
   const settingColumns = new Set(all('PRAGMA table_info(user_settings)').map((col) => col.name));
-  // Chỉ nhận bản ghi con khi bản ghi cha thuộc về chính user đang import (tránh ghi đè dữ liệu người khác)
-  const owns = (table, id) => id !== null && id !== undefined && Boolean(one(`SELECT 1 AS ok FROM ${table} WHERE id = ? AND user_id = ?`, [id, userId]));
   const tx = db.transaction(() => {
     restoreUploadedFiles(data.uploads);
     if (data.user) {
@@ -2836,38 +2961,104 @@ function importBackupData(userId, backup) {
         exercise.image_path || null, exercise.gif_path || null, userId, exercise.is_hidden ? 1 : 0, exercise.custom_icon || '🏋️', exercise.display_media || 'auto', exercise.source_created_at || null
       );
     }
+    // Id trong file có thể đã được dùng trên server này (bởi người khác, hoặc bản ghi khác). Trước đây các dòng đó
+    // bị bỏ qua âm thầm. Giờ: trùng đúng bản ghi thì giữ bản đang có, còn lại thì cấp id mới và đổi tham chiếu.
+    const groupIds = new Map();
+    const routineIds = new Map();
+    const sessionIds = new Map();
+    const compositionIds = new Map();
+    const place = (table, row, keys, map) => {
+      const where = keys.map((key) => `${key} IS ?`).join(' AND ');
+      const values = keys.map((key) => row[key] ?? null);
+      const same = one(`SELECT id FROM ${table} WHERE user_id = ? AND ${where} ORDER BY id = ? DESC LIMIT 1`, [userId, ...values, row.id ?? null]);
+      if (same) { map?.set(Number(row.id), same.id); return { exists: true, id: same.id }; }
+      const taken = one(`SELECT id FROM ${table} WHERE id = ?`, [row.id ?? null]);
+      return { exists: false, id: taken ? null : (row.id ?? null) };
+    };
+    const insert = (table, row) => {
+      const columns = tableColumns(table);
+      const keys = Object.keys(row).filter((key) => columns.includes(key) && row[key] !== undefined);
+      return db.prepare(`INSERT INTO ${table} (${keys.map((key) => `"${key}"`).join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`)
+        .run(...keys.map((key) => row[key])).lastInsertRowid;
+    };
+    const mapped = (map, id) => (id === null || id === undefined ? null : map.get(Number(id)) ?? null);
+
     for (const group of data.groups || []) {
-      db.prepare('INSERT OR IGNORE INTO custom_groups (id, user_id, name, icon, color_hex, created_at, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(group.id, userId, group.name, group.icon || '\u{1F4AA}', group.color_hex || '#78e0a6', group.created_at, group.order_index ?? 1, group.is_superset || 0, group.superset_rounds || 1);
+      const spot = place('custom_groups', group, group.created_at ? ['created_at', 'name'] : ['name'], groupIds);
+      if (spot.exists) continue;
+      groupIds.set(Number(group.id), insert('custom_groups', {
+        id: spot.id, user_id: userId, name: group.name, icon: group.icon || '\u{1F4AA}', color_hex: group.color_hex || '#78e0a6',
+        created_at: group.created_at || undefined, order_index: group.order_index ?? 1, is_superset: group.is_superset || 0, superset_rounds: group.superset_rounds || 1
+      }));
     }
     for (const item of data.groupExercises || []) {
-      if (!owns('custom_groups', item.group_id)) continue;
-      db.prepare('INSERT OR IGNORE INTO group_exercises (id, group_id, exercise_id, icon, order_index) VALUES (?, ?, ?, ?, ?)').run(item.id, item.group_id, item.exercise_id, item.icon || '🏋️', item.order_index || 1);
+      const groupId = mapped(groupIds, item.group_id);
+      if (!groupId || !one('SELECT id FROM exercises WHERE id = ?', [item.exercise_id])) continue;
+      db.prepare('INSERT OR IGNORE INTO group_exercises (group_id, exercise_id, icon, order_index) VALUES (?, ?, ?, ?)').run(groupId, item.exercise_id, item.icon || '🏋️', item.order_index || 1);
     }
     for (const routine of data.routines || []) {
-      db.prepare('INSERT OR IGNORE INTO routines (id, user_id, name, color_hex, created_at, order_index) VALUES (?, ?, ?, ?, ?, ?)').run(routine.id, userId, routine.name, routine.color_hex || '#c8ff2e', routine.created_at, routine.order_index ?? 1);
+      const spot = place('routines', routine, routine.created_at ? ['created_at', 'name'] : ['name'], routineIds);
+      if (spot.exists) continue;
+      routineIds.set(Number(routine.id), insert('routines', {
+        id: spot.id, user_id: userId, name: routine.name, color_hex: routine.color_hex || '#c8ff2e', created_at: routine.created_at || undefined, order_index: routine.order_index ?? 1
+      }));
     }
     for (const item of data.routineGroups || []) {
-      if (!owns('routines', item.routine_id) || !owns('custom_groups', item.group_id)) continue;
-      db.prepare('INSERT OR IGNORE INTO routine_groups (id, routine_id, group_id, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?, ?)').run(item.id, item.routine_id, item.group_id, item.order_index || 1, item.is_superset || 0, item.superset_rounds || 1);
+      const routineId = mapped(routineIds, item.routine_id);
+      const groupId = mapped(groupIds, item.group_id);
+      if (!routineId || !groupId || one('SELECT id FROM routine_groups WHERE routine_id = ? AND group_id = ?', [routineId, groupId])) continue;
+      db.prepare('INSERT OR IGNORE INTO routine_groups (routine_id, group_id, order_index, is_superset, superset_rounds) VALUES (?, ?, ?, ?, ?)').run(routineId, groupId, item.order_index || 1, item.is_superset || 0, item.superset_rounds || 1);
     }
     for (const rule of data.scheduleRules || []) {
-      if (!owns('routines', rule.routine_id)) continue;
-      db.prepare('INSERT OR IGNORE INTO routine_schedule_rules (id, user_id, routine_id, mode, day_of_week, order_index) VALUES (?, ?, ?, ?, ?, ?)').run(rule.id, userId, rule.routine_id, rule.mode, rule.day_of_week, rule.order_index);
+      const routineId = mapped(routineIds, rule.routine_id);
+      if (!routineId || one('SELECT id FROM routine_schedule_rules WHERE user_id = ? AND mode = ? AND day_of_week IS ? AND order_index IS ?', [userId, rule.mode, rule.day_of_week ?? null, rule.order_index ?? null])) continue;
+      db.prepare('INSERT OR IGNORE INTO routine_schedule_rules (user_id, routine_id, mode, day_of_week, order_index) VALUES (?, ?, ?, ?, ?)').run(userId, routineId, rule.mode, rule.day_of_week ?? null, rule.order_index ?? null);
     }
     for (const session of data.sessions || []) {
-      if ((session.routine_id != null && !owns('routines', session.routine_id)) || (session.group_id != null && !owns('custom_groups', session.group_id))) continue;
-      db.prepare('INSERT OR IGNORE INTO workout_sessions (id, user_id, routine_id, group_id, schedule_mode, status, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(session.id, userId, session.routine_id, session.group_id, session.schedule_mode, session.status, session.started_at, session.completed_at);
+      const spot = place('workout_sessions', session, ['started_at', 'completed_at'], sessionIds);
+      if (spot.exists) continue;
+      sessionIds.set(Number(session.id), insert('workout_sessions', {
+        id: spot.id, user_id: userId, routine_id: mapped(routineIds, session.routine_id), group_id: mapped(groupIds, session.group_id),
+        schedule_mode: session.schedule_mode || 'FREE', status: session.status, started_at: session.started_at, completed_at: session.completed_at ?? null, used_superset: session.used_superset ? 1 : 0
+      }));
     }
     for (const log of data.logs || []) {
-      if (!owns('workout_sessions', log.session_id)) continue;
-      db.prepare('INSERT OR IGNORE INTO workout_logs (id, session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(log.id, log.session_id, userId, log.exercise_id, log.set_index, log.weight_kg, log.weight_unit || 'kg', log.reps, JSON.stringify(normalizeMetrics(log.metrics_json || log.metrics || {})), log.completed_at);
+      const sessionId = mapped(sessionIds, log.session_id);
+      if (!sessionId || !one('SELECT id FROM exercises WHERE id = ?', [log.exercise_id])) continue;
+      if (one('SELECT id FROM workout_logs WHERE session_id = ? AND exercise_id = ? AND set_index = ?', [sessionId, log.exercise_id, log.set_index])) continue;
+      db.prepare('INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(sessionId, userId, log.exercise_id, log.set_index, log.weight_kg, log.weight_unit || 'kg', log.reps, JSON.stringify(normalizeMetrics(log.metrics_json || log.metrics || {})), log.completed_at);
     }
     for (const note of data.exerciseNotes || []) {
+      if (!one('SELECT id FROM exercises WHERE id = ?', [note.exercise_id])) continue;
+      if (one('SELECT 1 AS ok FROM exercise_notes WHERE user_id = ? AND exercise_id = ?', [userId, note.exercise_id])) continue;
       const restoredTemplate = normalizeLogTemplate(note.log_template || 'strength');
-      db.prepare('INSERT OR IGNORE INTO exercise_notes (user_id, exercise_id, note, target_sets, weight_mode, manual_weight_kg, default_reps, default_weight_kg, log_template, metric_schema_json, input_options_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(userId, note.exercise_id, note.note || '', note.target_sets || 3, note.weight_mode || 'KG', note.manual_weight_kg ?? null, note.default_reps ?? null, note.default_weight_kg ?? null, restoredTemplate, JSON.stringify(normalizeMetricSchema(note.metric_schema_json || note.metricSchema || [], restoredTemplate)), JSON.stringify(normalizeInputOptions(note.input_options_json || note.inputOptions || {})), note.updated_at);
+      insert('exercise_notes', {
+        user_id: userId, exercise_id: note.exercise_id, note: note.note || '', target_sets: note.target_sets || 3, weight_mode: note.weight_mode || 'KG',
+        manual_weight_kg: note.manual_weight_kg ?? null, manual_weight_lb: note.manual_weight_lb ?? null, manual_unit: note.manual_unit === 'lb' ? 'lb' : 'kg',
+        default_reps: note.default_reps ?? null, default_weight_kg: note.default_weight_kg ?? null, log_template: restoredTemplate,
+        metric_schema_json: JSON.stringify(normalizeMetricSchema(note.metric_schema_json || note.metricSchema || [], restoredTemplate)),
+        input_options_json: JSON.stringify(normalizeInputOptions(note.input_options_json || note.inputOptions || {})),
+        default_duration_unit: note.default_duration_unit === 'min' ? 'min' : 'sec',
+        default_distance_unit: ['km', 'mile', 'm'].includes(note.default_distance_unit) ? note.default_distance_unit : 'km',
+        target_reps: note.target_reps ?? null, load_direction: normalizeLoadDirection(note.load_direction), updated_at: note.updated_at || undefined
+      });
+    }
+    for (const row of data.manualSets || []) {
+      if (!one('SELECT id FROM exercises WHERE id = ?', [row.exercise_id])) continue;
+      db.prepare('INSERT OR IGNORE INTO exercise_set_manual (user_id, exercise_id, set_index, manual_weight_kg, manual_weight_lb) VALUES (?, ?, ?, ?, ?)').run(userId, row.exercise_id, row.set_index, row.manual_weight_kg ?? null, row.manual_weight_lb ?? null);
+    }
+    for (const row of data.bodyCompositions || []) {
+      const spot = place('body_composition_logs', row, ['logged_at'], compositionIds);
+      if (spot.exists) continue;
+      compositionIds.set(Number(row.id), insert('body_composition_logs', { ...row, id: spot.id, user_id: userId }));
+    }
+    for (const row of data.bodyMetricRanges || []) {
+      db.prepare('INSERT OR IGNORE INTO body_metric_ranges (user_id, metric_key, boundaries_json) VALUES (?, ?, ?)').run(userId, row.metric_key, row.boundaries_json || '[]');
     }
     for (const weight of data.bodyWeights || []) {
-      db.prepare('INSERT OR IGNORE INTO body_weight_logs (id, user_id, weight, unit, logged_at) VALUES (?, ?, ?, ?, ?)').run(weight.id, userId, weight.weight, weight.unit || 'kg', weight.logged_at);
+      const spot = place('body_weight_logs', weight, ['logged_at', 'weight']);
+      if (spot.exists) continue;
+      insert('body_weight_logs', { id: spot.id, user_id: userId, weight: weight.weight, unit: weight.unit || 'kg', logged_at: weight.logged_at, source_composition_id: mapped(compositionIds, weight.source_composition_id) });
     }
   });
   tx();
