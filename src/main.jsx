@@ -47,11 +47,6 @@ import {
   UserRound
 } from 'lucide-react';
 import { WheelPicker as ReactWheelPicker, WheelPickerWrapper } from '@ncdai/react-wheel-picker';
-import { Area, AreaChart, Brush, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import * as echarts from 'echarts/core';
-import { LineChart as EChartsLineChart } from 'echarts/charts';
-import { DataZoomComponent, GridComponent, TooltipComponent } from 'echarts/components';
-import { CanvasRenderer } from 'echarts/renderers';
 import '@ncdai/react-wheel-picker/style.css';
 import './styles.css';
 import { createT } from './i18n.js';
@@ -78,9 +73,6 @@ import { applyLoadDelta, isAssistedExercise, nextLoadPlan } from '../shared/prog
 import { BODY_COMPOSITION_METRIC_DEFS, BODY_TYPE_ZONES, gradeColorTier, GRADE_TIER_COLORS } from '../shared/bodyCompositionMetrics.js';
 import { DEFAULT_METRIC_BOUNDARIES, metricAnalysis, metricDescription } from '../shared/bodyCompositionCopy.js';
 
-// Registers only the chart type/components actually used (line chart + zoom slider) instead of
-// pulling in all of echarts, which keeps this out of the "chunks larger than 500kB" bundle warning.
-echarts.use([EChartsLineChart, GridComponent, TooltipComponent, DataZoomComponent, CanvasRenderer]);
 
 function getMuscleNames(settings) {
   const locale = settings?.locale || '';
@@ -7872,20 +7864,30 @@ function EChart({ option, height = 240 }) {
   const containerRef = React.useRef(null);
   const chartRef = React.useRef(null);
 
+  const optionRef = React.useRef(option);
+  optionRef.current = option;
+
   useEffect(() => {
+    let cancelled = false;
+    let cleanup = () => {};
+    import('./echartsSetup.js').then(({ default: echarts }) => {
+    if (cancelled || !containerRef.current) return;
     const chart = echarts.init(containerRef.current);
     chartRef.current = chart;
+    chart.setOption(optionRef.current, true);
     // A window 'resize' listener alone misses this: the container's own width can change from
     // CSS layout settling (e.g. this chart mounting inside a tab that just became visible) with
     // no window resize event at all, leaving the axis tick spacing computed against a stale
     // (often too-narrow) initial width — ResizeObserver catches that directly on the element.
     const observer = new ResizeObserver(() => chart.resize());
     observer.observe(containerRef.current);
-    return () => {
+    cleanup = () => {
       observer.disconnect();
       chart.dispose();
       chartRef.current = null;
     };
+    }).catch(() => {});
+    return () => { cancelled = true; cleanup(); };
   }, []);
 
   useEffect(() => {
@@ -8376,6 +8378,8 @@ function BodyCompositionSection({ userId, settings }) {
 
 function Analytics({ userId, settings }) {
   const t = useLang();
+  const [charts, setCharts] = useState(null);
+  useEffect(() => { import('recharts').then(setCharts).catch(() => {}); }, []);
   const rangeOptions = getRangeOptions();
   const [analytics, setAnalytics] = useState({ exercises: [], exerciseRows: [], routines: [], sessionRows: [] });
   const [weights, setWeights] = useState([]);
@@ -8439,6 +8443,9 @@ function Analytics({ userId, settings }) {
     .filter((row) => !selectedRoutineName || row.name === selectedRoutineName)
     .map((row) => ({ ...row, ts: parseServerDate(row.completed_at)?.getTime(), label: formatDateTime(row.completed_at, settings, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) }));
   const selectedExercise = analytics.exercises.find((exercise) => exercise.id === selectedExerciseId);
+
+  if (!charts) return <p className="panel">{t('loading')}</p>;
+  const { Area, AreaChart, Brush, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } = charts;
 
   return (
     <section className="space-y-4">
