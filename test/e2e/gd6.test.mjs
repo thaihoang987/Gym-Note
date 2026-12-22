@@ -36,9 +36,9 @@ before(async () => {
 after(async () => { await app?.browser.close(); db?.close(); await srv.stop(); });
 
 async function openGroup(page, name) {
-  await page.getByRole('button', { name: 'Home' }).click();
-  await page.locator('.panel button', { hasText: name }).first().click();
-  await page.getByText('Start', { exact: true }).first().click();
+  await page.getByRole('button', { name: 'Home', exact: true }).click();
+  await page.locator('.plan-card', { hasText: name }).locator('.plan-name').click();
+  await page.locator('.usheet .utile').first().click();
   await page.waitForSelector('button.set-check');
   await page.waitForTimeout(500);
 }

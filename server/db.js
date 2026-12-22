@@ -377,6 +377,9 @@ export function migrate() {
   if (!hasColumn('workout_logs', 'metrics_json')) {
     db.exec("ALTER TABLE workout_logs ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'");
   }
+  if (!hasColumn('workout_logs', 'set_type')) {
+    db.exec("ALTER TABLE workout_logs ADD COLUMN set_type TEXT NOT NULL DEFAULT 'normal'");
+  }
   if (!hasColumn('workout_logs', 'client_id')) {
     db.exec('ALTER TABLE workout_logs ADD COLUMN client_id TEXT');
   }
@@ -386,6 +389,49 @@ export function migrate() {
   if (!hasColumn('users', 'session_id')) {
     db.exec('ALTER TABLE users ADD COLUMN session_id TEXT');
   }
+  if (!hasColumn('users', 'disabled')) db.exec('ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0');
+  if (!hasColumn('users', 'deleted_at')) db.exec('ALTER TABLE users ADD COLUMN deleted_at TEXT');
+  if (!hasColumn('users', 'last_login_at')) db.exec('ALTER TABLE users ADD COLUMN last_login_at TEXT');
+  if (!hasColumn('user_settings', 'notify_days')) db.exec("ALTER TABLE user_settings ADD COLUMN notify_days TEXT NOT NULL DEFAULT '1,2,3,4,5'");
+  if (!hasColumn('user_settings', 'rep_range_min')) db.exec('ALTER TABLE user_settings ADD COLUMN rep_range_min INTEGER NOT NULL DEFAULT 0');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      sid TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      device TEXT,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    INSERT OR IGNORE INTO user_sessions (sid, user_id) SELECT session_id, id FROM users WHERE session_id IS NOT NULL AND session_id NOT LIKE 'revoked-%' AND NOT EXISTS (SELECT 1 FROM user_sessions s WHERE s.user_id = users.id);
+    CREATE TABLE IF NOT EXISTS invites (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      actor_id INTEGER,
+      action TEXT NOT NULL,
+      target_id INTEGER,
+      detail TEXT
+    );
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      endpoint TEXT NOT NULL UNIQUE,
+      keys_json TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS push_sent (
+      user_id INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      day TEXT NOT NULL,
+      PRIMARY KEY (user_id, kind, day)
+    );
+  `);
   db.exec(`
     CREATE TABLE IF NOT EXISTS applied_ops (
       user_id INTEGER NOT NULL,

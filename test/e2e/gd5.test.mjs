@@ -18,7 +18,7 @@ after(async () => { await app?.browser.close(); await srv.stop(); });
 
 test('a whole workout done offline survives a reload and syncs once, without duplicates', async () => {
   const { page, context } = app;
-  await page.getByRole('button', { name: 'Schedule' }).click();
+  await page.getByRole('button', { name: 'Schedule', exact: true }).click();
   await page.waitForTimeout(1500); // để dữ liệu offline được tải xong
   await context.setOffline(true);
   await page.waitForTimeout(500);
@@ -46,7 +46,7 @@ test('a whole workout done offline survives a reload and syncs once, without dup
   assert.ok(rows.every((r) => r.opId), 'rows keyed by opId');
 
   // Kết thúc buổi tập offline
-  await page.getByRole('button', { name: 'Workout' }).click();
+  await page.getByRole('button', { name: 'Workout', exact: true }).click();
   await page.waitForTimeout(800);
   const endBtn = page.getByRole('button', { name: 'End workout' });
   await endBtn.click();

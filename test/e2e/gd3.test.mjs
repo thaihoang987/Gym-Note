@@ -29,7 +29,7 @@ test('opening the app downloads history, session details and the data needed off
 });
 
 test('a write while online does not wipe the offline copy of dashboard/history', async () => {
-  await app.page.getByRole('button', { name: 'Schedule' }).click();
+  await app.page.getByRole('button', { name: 'Schedule', exact: true }).click();
   await addGroupUi(app.page, 'Online group');
   await app.context.setOffline(true);
   await app.page.waitForTimeout(400); // vượt thời gian flush ghi ngầm
@@ -44,7 +44,7 @@ test('history is viewable after going offline and reloading', async () => {
   await app.context.setOffline(true);
   await app.page.reload();
   await app.page.waitForSelector('header h1', { timeout: 15000 });
-  await app.page.getByRole('button', { name: 'Analytics' }).click();
+  await app.page.getByRole('button', { name: 'Analytics', exact: true }).click();
   await app.page.waitForTimeout(800);
   const text = await app.page.locator('body').innerText();
   assert.ok(!/error|failed to fetch/i.test(text), 'no error text shown offline');

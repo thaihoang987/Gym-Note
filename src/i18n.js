@@ -1,4 +1,6 @@
-﻿const translations = {
+﻿import { upgradeTranslations } from './i18nUpgrade.js';
+
+const translations = {
   'en-US': {
     // nav
     nav_home: 'Home', schedule_record: 'Schedule Record', nav_back_today: 'Today', nav_prev_week: 'Previous', nav_next_week: 'Next', nav_start: 'Workout', nav_library: 'Exercises', nav_builder: 'Schedule', nav_analytics: 'Analytics', nav_settings: 'Settings',
@@ -3712,6 +3714,10 @@ for (const [locale, dict] of Object.entries(progressTranslations)) {
 
 for (const [locale, dict] of Object.entries(workoutMetricTranslations)) {
   Object.assign(translations[locale] || translations['en-US'], dict);
+}
+
+for (const [locale, dict] of Object.entries(upgradeTranslations)) {
+  Object.assign(translations[locale], dict);
 }
 
 export function createT(locale) {

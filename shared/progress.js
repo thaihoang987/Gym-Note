@@ -24,6 +24,9 @@ const weightOf = (set) => num(set?.weightKg ?? set?.weight_kg);
 const sum = (list) => list.reduce((total, value) => total + value, 0);
 const max = (list) => (list.length ? Math.max(...list) : 0);
 const EPS = 1e-6;
+// Set khởi động không tính vào tiến bộ, kỷ lục và gợi ý
+export const isWarmup = (set) => (set?.setType ?? set?.set_type) === 'warmup';
+const workingOnly = (sets) => sets.filter((set) => !isWarmup(set));
 
 // Công thức Epley sai lệch lớn khi reps cao, nên chỉ tính tối đa 15 reps
 const oneRm = (set) => (weightOf(set) > 0 && num(set.reps) > 0 ? weightOf(set) * (1 + Math.min(15, num(set.reps)) / 30) : 0);
@@ -82,7 +85,9 @@ export function progressRule(template, assisted, sets = []) {
 }
 
 // 'first' (chưa có buổi trước để so) | 'improved' | 'same' | 'declined'
-export function compareProgress({ template = 'strength', assisted = false, sets = [], previous = [] }) {
+export function compareProgress({ template = 'strength', assisted = false, sets: allSets = [], previous: allPrevious = [] }) {
+  const sets = workingOnly(allSets);
+  const previous = workingOnly(allPrevious);
   if (!previous.length || !sets.length) return 'first';
   const better = RULES[progressRule(template, assisted, [...sets, ...previous])];
   const now = facts(sets);
@@ -94,7 +99,7 @@ export function compareProgress({ template = 'strength', assisted = false, sets 
 // Gợi ý cho buổi sau: khi MỌI set buổi trước đều đạt số rep mục tiêu thì đổi mức tạ một nấc
 // (tăng, hoặc giảm trợ lực); chưa đạt thì giữ nguyên. `advance` null = không áp dụng.
 export function nextLoadPlan({ previous = [], targetReps = 12, targetSets = 1, stepKg = 2.5, assisted = false, enabled = true }) {
-  const working = previous.filter((set) => num(set.reps) > 0);
+  const working = previous.filter((set) => num(set.reps) > 0 && !isWarmup(set));
   if (!enabled || !working.length) return { advance: null, deltaKg: 0 };
   const reached = working.length >= Math.max(1, Math.min(num(targetSets), 20)) && working.every((set) => num(set.reps) >= num(targetReps));
   // Hết trợ lực rồi thì không giảm thêm được; bài không dùng tạ thì không tự thêm tạ

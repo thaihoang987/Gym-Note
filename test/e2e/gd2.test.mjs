@@ -9,7 +9,7 @@ after(async () => { await app?.browser.close(); await srv.stop(); });
 test('groups, a routine using them and a session created offline sync in order via client ids', async () => {
   const { page, context } = app;
   assert.ok(token, 'auth token found');
-  await page.getByRole('button', { name: 'Schedule' }).click();
+  await page.getByRole('button', { name: 'Schedule', exact: true }).click();
   await page.waitForTimeout(500);
   await context.setOffline(true);
   await page.waitForTimeout(400);

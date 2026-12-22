@@ -3,13 +3,17 @@ import ExcelJS from 'exceljs';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { authVersion, dataDir, db, getExerciseTranslation, hashPassword, importHasaneyldrmDataset, migrate, publicExercise, rootDir, uploadDir, verifyPassword } from './db.js';
 import { distanceBucket, normalizeLogTemplate, templateDefaultMetrics, templateHasReps, templateHasWeight, templatePrimaryChain } from '../shared/logTemplates.js';
-import { compareProgress, isAssistedExercise, normalizeLoadDirection } from '../shared/progress.js';
+import { compareProgress, isAssistedExercise, isWarmup, normalizeLoadDirection } from '../shared/progress.js';
 import { BODY_COMPOSITION_METRIC_DEFS } from '../shared/bodyCompositionMetrics.js';
 import { ocrBodyCompositionImage } from './ocr.js';
+import { installAccountRoutes, deviceName } from './account.js';
+import { createBackups } from './backups.js';
+import { createReminders } from './reminders.js';
 import { SCHEMA_VERSION, installClientRefResolver, installErrorCodes, installOpIdempotency, newClientRefStore, newSessionId, pruneAppliedOps } from './offlineSupport.js';
 
 const app = express();
@@ -60,8 +64,9 @@ setInterval(() => pruneAppliedOps(db), 6 * 60 * 60 * 1000).unref();
 app.use(cors());
 installErrorCodes(app);
 app.use(express.json({ limit: '200mb' }));
-app.use('/media', express.static(path.join(rootDir, 'hasaneyldrm-exercises-dataset')));
-app.use('/uploads', express.static(uploadDir));
+// Tên file ảnh đã có mã riêng nên điện thoại được giữ 30 ngày, không phải hỏi lại từng ảnh
+app.use('/media', express.static(path.join(rootDir, 'hasaneyldrm-exercises-dataset'), { maxAge: '30d', immutable: true }));
+app.use('/uploads', express.static(uploadDir, { maxAge: '30d', immutable: true }));
 
 // ── Xác thực bằng token ký HMAC ───────────────────────────────────────────────
 // Token = base64url({ u: userId, v: authVersion }) + '.' + HMAC. authVersion đổi khi đổi mật khẩu
@@ -96,18 +101,18 @@ function verifyToken(token) {
   if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return { code: 'UNAUTHORIZED' };
   let payload;
   try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return { code: 'UNAUTHORIZED' }; }
-  const user = one('SELECT id, password_hash, session_id FROM users WHERE id = ?', [Number(payload?.u)]);
-  if (!user || authVersion(user.password_hash) !== payload.v) return { code: 'UNAUTHORIZED' };
-  // Mỗi tài khoản chỉ có 1 phiên hợp lệ: đăng nhập ở thiết bị khác đổi session_id.
+  const user = one('SELECT id, password_hash, session_id, disabled, deleted_at FROM users WHERE id = ?', [Number(payload?.u)]);
+  if (!user || user.disabled || user.deleted_at || authVersion(user.password_hash) !== payload.v) return { code: 'UNAUTHORIZED' };
+  // Nhiều thiết bị cùng đăng nhập được; "đăng xuất thiết bị" xoá phiên trong user_sessions.
   // Token cũ chưa có `s` chỉ còn dùng được khi chưa ai đăng nhập lại (user.session_id còn NULL).
-  if (user.session_id && payload.s !== user.session_id) return { code: 'SESSION_REPLACED' };
-  return { userId: user.id };
+  if (payload.s ? !one('SELECT 1 AS ok FROM user_sessions WHERE sid = ? AND user_id = ?', [payload.s, user.id]) : user.session_id) return { code: 'SESSION_REPLACED' };
+  return { userId: user.id, sessionId: payload.s || '' };
 }
 
 const PUBLIC_API_PATHS = new Set(['/api/login', '/api/health']);
 app.use('/api', (req, res, next) => {
   const fullPath = `/api${req.path}`.replace(/\/+$/, '');
-  if (PUBLIC_API_PATHS.has(fullPath) || req.method === 'OPTIONS') return next();
+  if (PUBLIC_API_PATHS.has(fullPath) || fullPath.startsWith('/api/invite/') || req.method === 'OPTIONS') return next();
   const header = String(req.headers.authorization || '');
   const token = header.startsWith('Bearer ') ? header.slice(7) : (req.headers['x-auth-token'] || req.query.token);
   const verified = verifyToken(String(token || ''));
@@ -116,10 +121,13 @@ app.use('/api', (req, res, next) => {
     return res.status(401).json({ error: message, code: verified.code });
   }
   req.authUserId = verified.userId;
+  req.authSessionId = verified.sessionId;
   next();
 });
 installOpIdempotency(app, db);
 const clientRefs = newClientRefStore(db);
+const backups = createBackups({ db, dataDir, log: (level, message) => writeServerLog(level, message) });
+const reminders = createReminders({ db, dataDir, log: (level, message) => writeServerLog(level, message) });
 installClientRefResolver(app, clientRefs);
 
 // Giới hạn đăng nhập sai: 8 lần / 10 phút cho mỗi (IP, tên đăng nhập)
@@ -216,7 +224,7 @@ function assistedExerciseIds(userId) {
     WHERE wl.user_id = ?
   `, [userId]).filter((row) => isAssistedExercise(row, row.load_direction || 'auto')).map((row) => row.id);
 }
-const LOAD_VOLUME_SQL = 'CASE WHEN wl.exercise_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE wl.weight_kg * wl.reps END';
+const LOAD_VOLUME_SQL = 'CASE WHEN wl.set_type = \'warmup\' OR wl.exercise_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE wl.weight_kg * wl.reps END';
 
 function one(sql, params = []) {
   return db.prepare(sql).get(...params);
@@ -387,6 +395,7 @@ function assistPr(rows) {
 
 function buildPrStats(rows = [], template = 'strength', assisted = false) {
   const stats = { template: {}, metrics: {}, metricOneRm: null, paceByDistance: {} };
+  rows = rows.filter((row) => !isWarmup(row));
   for (const raw of rows) {
     const row = logRow(raw);
     const metrics = row.metrics || {};
@@ -1371,8 +1380,9 @@ app.get('/api/bootstrap', (req, res) => {
   const settings = one('SELECT * FROM user_settings WHERE user_id = ?', [userId]);
   const exerciseCount = one('SELECT COUNT(*) AS total FROM exercises').total;
   res.json({
-    users: users.map(publicUser),
+    users: (activeUser.role === 'ADMIN' ? users : [activeUser]).map(publicUser),
     activeUser: publicUser(activeUser),
+    storeLooksEmpty: !one('SELECT (SELECT COUNT(*) FROM workout_sessions) + (SELECT COUNT(*) FROM body_weight_logs) AS n').n && backups.status().count > 0,
     settings,
     exerciseCount,
     suggestion: smartSuggestion(userId)
@@ -1388,12 +1398,12 @@ app.post('/api/login', (req, res) => {
     loginFailed(key);
     return res.status(401).json({ error: 'Sai tài khoản hoặc mật khẩu' });
   }
+  if (user.disabled || user.deleted_at) return res.status(403).json({ error: 'Tài khoản đang bị khoá' });
   loginFailures.delete(key);
-  // Đăng nhập mới = phiên mới: các thiết bị đang đăng nhập khác bị thay thế
+  // Mỗi lần đăng nhập là một thiết bị riêng, các thiết bị khác vẫn dùng tiếp được
   const sessionId = newSessionId();
-  db.prepare('UPDATE users SET session_id = ? WHERE id = ?').run(sessionId, user.id);
-  broadcastToUser(user.id, { type: 'session-replaced' });
-  closeUserEventStreams(user.id);
+  db.prepare('INSERT INTO user_sessions (sid, user_id, device) VALUES (?, ?, ?)').run(sessionId, user.id, deviceName(req.headers['user-agent']));
+  db.prepare('UPDATE users SET session_id = ?, last_login_at = CURRENT_TIMESTAMP WHERE id = ?').run(sessionId, user.id);
   res.json({ user: publicUser(user), token: issueToken({ ...user, session_id: sessionId }) });
 });
 
@@ -1409,21 +1419,12 @@ app.post('/api/users', (req, res) => {
       'MEMBER',
       initials
     );
-    db.prepare('INSERT INTO user_settings (user_id) VALUES (?)').run(result.lastInsertRowid);
+    createSettings(result.lastInsertRowid, getUserId(req));
     res.status(201).json({ id: result.lastInsertRowid, name: req.body.name.trim(), username: req.body.username.trim(), avatar: initials });
   } catch (error) {
     if (String(error.message).includes('UNIQUE')) return res.status(409).json({ error: 'Tên đăng nhập đã tồn tại' });
     throw error;
   }
-});
-
-app.delete('/api/users/:id', (req, res) => {
-  const requesterId = getUserId(req);
-  const targetId = Number(req.params.id);
-  assertAdmin(requesterId);
-  if (requesterId === targetId) return res.status(400).json({ error: 'Admin không thể tự xoá chính mình' });
-  db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
-  res.json({ ok: true });
 });
 
 app.patch('/api/users/:id', (req, res) => {
@@ -1446,7 +1447,7 @@ app.patch('/api/users/:id', (req, res) => {
       }
     }
     db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(String(req.body.password)), targetId);
-    if (requesterId === targetId) newToken = issueToken(one('SELECT * FROM users WHERE id = ?', [targetId]));
+    if (requesterId === targetId) newToken = issueToken({ ...one('SELECT * FROM users WHERE id = ?', [targetId]), session_id: req.authSessionId });
   }
   if (req.body.avatar !== undefined) {
     if (typeof req.body.avatar !== 'string' || req.body.avatar.length > 2_000_000) {
@@ -1531,6 +1532,8 @@ app.patch('/api/settings', (req, res) => {
   if (req.body.notifyWeighFrequency !== undefined && ['off', 'daily', 'weekly'].includes(req.body.notifyWeighFrequency)) addUpdate('notify_weigh_frequency', req.body.notifyWeighFrequency);
   if (req.body.notifyWeighTime !== undefined && /^\d{2}:\d{2}$/.test(req.body.notifyWeighTime)) addUpdate('notify_weigh_time', req.body.notifyWeighTime);
   if (req.body.notifyProgressPhotoFrequency !== undefined && ['off', 'weekly', 'monthly'].includes(req.body.notifyProgressPhotoFrequency)) addUpdate('notify_progress_photo_frequency', req.body.notifyProgressPhotoFrequency);
+  if (req.body.notifyDays !== undefined) addUpdate('notify_days', [...new Set((Array.isArray(req.body.notifyDays) ? req.body.notifyDays : []).map(Number).filter((d) => d >= 0 && d <= 6))].join(','));
+  if (req.body.repRangeMin !== undefined) addUpdate('rep_range_min', Math.max(0, Math.min(100, Math.round(Number(req.body.repRangeMin) || 0))));
   const booleanMap = {
     progressiveOverload: 'progressive_overload',
     soundRestDone: 'sound_rest_done',
@@ -2024,7 +2027,7 @@ app.delete('/api/schedule-rules/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-function getRecentHistory(userId, limit = 20, offset = 0) {
+function getRecentHistory(userId, limit = 20, offset = 0, name = '') {
   return all(`
     SELECT
       ws.id,
@@ -2052,10 +2055,11 @@ function getRecentHistory(userId, limit = 20, offset = 0) {
     LEFT JOIN custom_groups cg ON cg.id = ws.group_id
     LEFT JOIN workout_logs wl ON wl.session_id = ws.id
     WHERE ws.user_id = ? AND ws.status = 'COMPLETED'
+      AND (? = '' OR COALESCE(r.name, cg.name, '') = ?)
     GROUP BY ws.id
     ORDER BY ws.completed_at DESC
     LIMIT ? OFFSET ?
-  `, [userId, limit, offset]).map((row) => ({
+  `, [userId, name, name, limit, offset]).map((row) => ({
     ...row,
     isSuperset: Boolean(row.is_superset),
     imageUrl: assetUrl(row.image_path),
@@ -2069,6 +2073,47 @@ app.post('/api/weekly/reset', (req, res) => {
   db.prepare('UPDATE user_settings SET weekly_last_reset_at = ? WHERE user_id = ?').run(nowIso, userId);
   res.json({ ok: true, weeklyLastResetAt: nowIso, suggestion: smartSuggestion(userId) });
 });
+
+// 7 ngày gần nhất so với 7 ngày trước đó, kèm cơ đã tập để Trang chủ và hình người dùng chung
+function lastSevenDays(userId) {
+  const counts = (from, to) => one(`
+    SELECT COUNT(DISTINCT ws.id) AS sessions, COUNT(wl.id) AS sets
+    FROM workout_sessions ws
+    LEFT JOIN workout_logs wl ON wl.session_id = ws.id
+    WHERE ws.user_id = ? AND ws.status = 'COMPLETED'
+      AND date(ws.completed_at, 'localtime') BETWEEN date('now', 'localtime', ?) AND date('now', 'localtime', ?)
+  `, [userId, from, to]);
+  const minutes = (from, to) => formatMinutes(one(`
+    SELECT COALESCE(SUM((julianday(completed_at) - julianday(started_at)) * 86400), 0) AS seconds
+    FROM workout_sessions
+    WHERE user_id = ? AND status = 'COMPLETED'
+      AND date(completed_at, 'localtime') BETWEEN date('now', 'localtime', ?) AND date('now', 'localtime', ?)
+  `, [userId, from, to]).seconds);
+  const exercises = all(`
+    SELECT e.id, e.name, e.target, e.muscle_group, e.secondary_muscles_json, e.image_path, e.gif_path, COUNT(wl.id) AS sets
+    FROM workout_logs wl
+    JOIN workout_sessions ws ON ws.id = wl.session_id
+    JOIN exercises e ON e.id = wl.exercise_id
+    WHERE wl.user_id = ? AND ws.status = 'COMPLETED' AND wl.set_type <> 'warmup'
+      AND date(ws.completed_at, 'localtime') >= date('now', 'localtime', '-6 days')
+    GROUP BY e.id
+    ORDER BY sets DESC
+  `, [userId]).map((row) => ({
+    id: row.id,
+    name: row.name,
+    target: row.target,
+    muscleGroup: row.muscle_group,
+    secondaryMuscles: safeJsonParse(row.secondary_muscles_json, []),
+    imageUrl: assetUrl(row.image_path),
+    gifUrl: assetUrl(row.gif_path),
+    sets: row.sets
+  }));
+  return {
+    current: { ...counts('-6 days', '+0 days'), minutes: minutes('-6 days', '+0 days') },
+    previous: { ...counts('-13 days', '-7 days'), minutes: minutes('-13 days', '-7 days') },
+    exercises
+  };
+}
 
 app.get('/api/dashboard', (req, res) => {
   const userId = getUserId(req);
@@ -2084,7 +2129,13 @@ app.get('/api/dashboard', (req, res) => {
     ORDER BY day ASC
   `, [userId]);
 
-  const recentHistory = getRecentHistory(userId, 20, 0);
+  const recentHistory = getRecentHistory(userId, 60, 0);
+  const previousPeriodSessions = one(`
+    SELECT COUNT(*) AS n FROM workout_sessions
+    WHERE user_id = ? AND status = 'COMPLETED'
+      AND date(completed_at, 'localtime') BETWEEN date('now', 'localtime', '-55 days') AND date('now', 'localtime', '-28 days')
+  `, [userId]).n;
+  const last7 = lastSevenDays(userId);
 
   const todaySummary = all(`
     SELECT
@@ -2108,7 +2159,7 @@ app.get('/api/dashboard', (req, res) => {
     GROUP BY l.exercise_id
   `, [userId]);
 
-  res.json({ suggestion: smartSuggestion(userId), weeklyStats: getWeeklyStats(userId), activityCalendar: calendar, recentHistory, todaySummary });
+  res.json({ suggestion: smartSuggestion(userId), weeklyStats: getWeeklyStats(userId), activityCalendar: calendar, recentHistory, todaySummary, previousPeriodSessions, last7, lastDone: Object.fromEntries(lastDoneByExercise(userId)) });
 });
 
 app.get('/api/history', (req, res) => {
@@ -2116,8 +2167,16 @@ app.get('/api/history', (req, res) => {
   cleanupStaleActiveSessions(userId);
   const limit = Math.max(1, Math.min(50, Number(req.query.limit || 20)));
   const offset = Math.max(0, Number(req.query.offset || 0));
-  const rows = getRecentHistory(userId, limit, offset);
-  res.json({ rows, hasMore: rows.length === limit });
+  const rows = getRecentHistory(userId, limit, offset, String(req.query.name || ''));
+  const names = all(`
+    SELECT DISTINCT COALESCE(r.name, cg.name) AS name
+    FROM workout_sessions ws
+    LEFT JOIN routines r ON r.id = ws.routine_id
+    LEFT JOIN custom_groups cg ON cg.id = ws.group_id
+    WHERE ws.user_id = ? AND ws.status = 'COMPLETED' AND COALESCE(r.name, cg.name) IS NOT NULL
+    ORDER BY name
+  `, [userId]).map((row) => row.name);
+  res.json({ rows, names, hasMore: rows.length === limit });
 });
 
 app.post('/api/sessions', (req, res) => {
@@ -2167,6 +2226,23 @@ app.post('/api/sessions', (req, res) => {
   res.status(201).json({ id: result.lastInsertRowid });
 });
 
+// Nhóm nhiều bài (hơn 7, không phải superset): bài lâu chưa tập lên trước
+function lastDoneByExercise(userId, before = null) {
+  return new Map(all(`
+    SELECT wl.exercise_id, MAX(ws.completed_at) AS last
+    FROM workout_logs wl
+    JOIN workout_sessions ws ON ws.id = wl.session_id
+    WHERE wl.user_id = ? AND ws.status = 'COMPLETED' AND (? IS NULL OR ws.completed_at < ?)
+    GROUP BY wl.exercise_id
+  `, [userId, before, before]).map((row) => [row.exercise_id, row.last]));
+}
+
+function staleFirst(userId, session, group, exercises) {
+  if (session.routine_id || !group || group.isSuperset || exercises.length <= 7) return exercises;
+  const last = lastDoneByExercise(userId, session.started_at);
+  return [...exercises].sort((a, b) => String(last.get(a.id) || '').localeCompare(String(last.get(b.id) || '')));
+}
+
 app.get('/api/sessions/active', (req, res) => {
   const userId = getUserId(req);
   cleanupStaleActiveSessions(userId);
@@ -2191,7 +2267,7 @@ app.get('/api/sessions/active', (req, res) => {
     })() : null;
     const counts = all('SELECT exercise_id, COUNT(*) AS completed_sets FROM workout_logs WHERE session_id = ? AND user_id = ? GROUP BY exercise_id', [session.id, userId]);
     const countByExercise = new Map(counts.map((row) => [row.exercise_id, row.completed_sets]));
-    const exercises = (routine?.exercises || group?.exercises || []).map((exercise) => ({ ...exercise, completedSets: countByExercise.get(exercise.id) || 0 }));
+    const exercises = staleFirst(userId, session, group, routine?.exercises || group?.exercises || []).map((exercise) => ({ ...exercise, completedSets: countByExercise.get(exercise.id) || 0 }));
     return { session, routine, group, exercises };
   });
   res.json({ session: payload[0].session, routine: payload[0].routine, group: payload[0].group, exercises: payload[0].exercises, sessions: payload });
@@ -2212,7 +2288,7 @@ app.get('/api/sessions/:id', (req, res) => {
   } : null;
   const counts = all('SELECT exercise_id, COUNT(*) AS completed_sets FROM workout_logs WHERE session_id = ? AND user_id = ? GROUP BY exercise_id', [session.id, userId]);
   const countByExercise = new Map(counts.map((row) => [row.exercise_id, row.completed_sets]));
-  const exercises = (routine?.exercises || group?.exercises || []).map((exercise) => ({ ...exercise, completedSets: countByExercise.get(exercise.id) || 0 }));
+  const exercises = staleFirst(userId, session, group, routine?.exercises || group?.exercises || []).map((exercise) => ({ ...exercise, completedSets: countByExercise.get(exercise.id) || 0 }));
   res.json({ session, routine, group, exercises });
 });
 
@@ -2274,7 +2350,7 @@ app.get('/api/sessions/:id/detail', (req, res) => {
         WHERE wl.user_id = ? AND wl.exercise_id = ? AND ws.status = 'COMPLETED' AND ws.id <> ? AND ws.completed_at <= ?
       `, [userId, row.exercise_id, sessionId, session.completed_at || session.started_at]);
       const previous = all(`
-        SELECT wl.id, wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at
+        SELECT wl.id, wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at, wl.set_type
         FROM workout_logs wl
         WHERE wl.user_id = ?
           AND wl.exercise_id = ?
@@ -2286,6 +2362,7 @@ app.get('/api/sessions/:id/detail', (req, res) => {
         weightKg: set.weight_kg,
         weightUnit: set.weight_unit || 'kg',
         reps: set.reps,
+        setType: set.set_type,
         metrics: normalizeMetrics(set.metrics_json || {}),
         completedAt: set.completed_at
       }));
@@ -2312,6 +2389,7 @@ app.get('/api/sessions/:id/detail', (req, res) => {
       weightKg: row.weight_kg,
       weightUnit: row.weight_unit || 'kg',
       reps: row.reps,
+      setType: row.set_type,
       metrics: normalizeMetrics(row.metrics_json || {}),
       completedAt: row.completed_at
     });
@@ -2319,8 +2397,9 @@ app.get('/api/sessions/:id/detail', (req, res) => {
 
   const exercises = Array.from(byExercise.values()).map(({ rows: exerciseRows, priorPr, ...exercise }) => {
     // Bài trợ lực không có "khối lượng tạ"; mức tốt nhất của nó là trợ lực thấp nhất
-    const volumeOf = (sets) => (exercise.assisted ? 0 : Math.round(sets.reduce((sum, set) => sum + Number(set.weightKg || 0) * Number(set.reps || 0), 0) * 100) / 100);
-    const bestOf = (sets) => {
+    const volumeOf = (sets) => (exercise.assisted ? 0 : Math.round(sets.filter((set) => !isWarmup(set)).reduce((sum, set) => sum + Number(set.weightKg || 0) * Number(set.reps || 0), 0) * 100) / 100);
+    const bestOf = (list) => {
+      const sets = list.filter((set) => !isWarmup(set));
       if (!sets.length) return 0;
       const weights = sets.map((set) => Number(set.weightKg || 0));
       return exercise.assisted ? Math.min(...weights) : Math.max(...weights);
@@ -2345,8 +2424,10 @@ app.get('/api/sessions/:id/detail', (req, res) => {
   // Bài tập lần đầu chưa có gì để so nên không tính vào tỉ lệ tiến bộ
   const comparableCount = exercises.filter((exercise) => exercise.progress !== 'first').length;
   const improvedCount = exercises.filter((exercise) => exercise.progress === 'improved').length;
+  const isFirstSession = !one("SELECT 1 AS x FROM workout_sessions WHERE user_id = ? AND status = 'COMPLETED' AND id <> ? AND completed_at <= ?", [userId, sessionId, session.completed_at || session.started_at]);
   res.json({
     session: { ...session, duration_minutes: formatMinutes(session.duration_seconds) },
+    isFirstSession,
     exercises,
     summary: {
       totalSets,
@@ -2358,6 +2439,74 @@ app.get('/api/sessions/:id/detail', (req, res) => {
       effectiveness: comparableCount ? Math.round((improvedCount / comparableCount) * 100) : 0
     }
   });
+});
+
+// Ghi bù buổi cũ và sửa buổi đã lưu: nhận cả danh sách set một lần
+function normalizeSetType(value) {
+  return ['warmup', 'drop', 'failure'].includes(value) ? value : 'normal';
+}
+
+function readSessionBody(userId, body) {
+  const fail = (message) => { throw Object.assign(new Error(message), { status: 400 }); };
+  const startedAt = clientTime(body.startedAt);
+  const completedAt = clientTime(body.completedAt);
+  if (!startedAt || !completedAt || completedAt < startedAt) fail('Invalid time');
+  const exercises = Array.isArray(body.exercises) ? body.exercises : [];
+  let total = 0;
+  for (const item of exercises) {
+    if (!one('SELECT id FROM exercises WHERE id = ? AND (custom_user_id IS NULL OR custom_user_id = ?)', [item.exerciseId, userId])) fail('Unknown exercise');
+    for (const set of item.sets || []) {
+      const weight = Number(set.weightKg || 0);
+      const reps = Number(set.reps || 0);
+      if (!Number.isFinite(weight) || weight < 0 || weight > 5000 || !Number.isFinite(reps) || reps < 0 || reps > 100000) fail('Invalid set');
+      total += 1;
+    }
+  }
+  if (!total || total > 500) fail('Invalid number of sets');
+  return { startedAt, completedAt, exercises };
+}
+
+function writeSessionLogs(userId, sessionId, { completedAt, exercises }) {
+  const existing = new Map(all('SELECT * FROM workout_logs WHERE session_id = ? AND user_id = ?', [sessionId, userId]).map((row) => [row.id, row]));
+  db.prepare('DELETE FROM workout_logs WHERE session_id = ? AND user_id = ?').run(sessionId, userId);
+  const insert = db.prepare(`INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, client_id, completed_at, set_type)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const index = new Map();
+  for (const item of exercises) {
+    for (const set of item.sets || []) {
+      const old = existing.get(Number(set.id));
+      const next = (index.get(item.exerciseId) || 0) + 1;
+      index.set(item.exerciseId, next);
+      // Set cũ giữ đơn vị, số đo phụ và mã đồng bộ
+      insert.run(sessionId, userId, item.exerciseId, next, Number(set.weightKg || 0), old?.weight_unit || 'kg', Number(set.reps || 0), old?.metrics_json || '{}', old?.client_id || null, completedAt, normalizeSetType(set.setType));
+    }
+  }
+}
+
+app.post('/api/sessions/backfill', (req, res) => {
+  const userId = getUserId(req);
+  const body = readSessionBody(userId, req.body);
+  const id = db.transaction(() => {
+    const sessionId = db.prepare("INSERT INTO workout_sessions (user_id, schedule_mode, status, started_at, completed_at) VALUES (?, 'FREE', 'COMPLETED', ?, ?)")
+      .run(userId, body.startedAt, body.completedAt).lastInsertRowid;
+    writeSessionLogs(userId, sessionId, body);
+    return sessionId;
+  })();
+  res.status(201).json({ id });
+});
+
+app.put('/api/sessions/:id/edit', (req, res) => {
+  const userId = getUserId(req);
+  const sessionId = Number(req.params.id);
+  if (!one("SELECT id FROM workout_sessions WHERE id = ? AND user_id = ? AND status = 'COMPLETED'", [sessionId, userId])) {
+    return res.status(404).json({ error: 'Session not found' });
+  }
+  const body = readSessionBody(userId, req.body);
+  db.transaction(() => {
+    db.prepare('UPDATE workout_sessions SET started_at = ?, completed_at = ? WHERE id = ?').run(body.startedAt, body.completedAt, sessionId);
+    writeSessionLogs(userId, sessionId, body);
+  })();
+  res.json({ ok: true });
 });
 
 app.delete('/api/sessions/:id', (req, res) => {
@@ -2407,9 +2556,9 @@ app.post('/api/sessions/:id/logs', (req, res) => {
   }
   const setIndex = one('SELECT COALESCE(MAX(set_index), 0) + 1 AS next_set FROM workout_logs WHERE session_id = ? AND exercise_id = ?', [sessionId, req.body.exerciseId]).next_set;
   const result = db.prepare(`
-    INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, client_id, completed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
-  `).run(sessionId, userId, req.body.exerciseId, setIndex, Number(req.body.weightKg || 0), weightUnit, Number(req.body.reps || 0), JSON.stringify(metrics), clientId, clientTime(req.body.completedAt));
+    INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, client_id, completed_at, set_type)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), ?)
+  `).run(sessionId, userId, req.body.exerciseId, setIndex, Number(req.body.weightKg || 0), weightUnit, Number(req.body.reps || 0), JSON.stringify(metrics), clientId, clientTime(req.body.completedAt), normalizeSetType(req.body.setType));
   if (req.body.isSuperset) {
     db.prepare('UPDATE workout_sessions SET used_superset = 1 WHERE id = ? AND user_id = ?').run(sessionId, userId);
   }
@@ -2456,7 +2605,7 @@ app.patch('/api/logs/:id', (req, res) => {
   const logId = Number(req.params.id);
   const log = one('SELECT * FROM workout_logs WHERE id = ? AND user_id = ?', [logId, userId]);
   if (!log) return res.status(404).json({ error: 'Không tìm thấy set' });
-  if (req.body.weightKg === undefined && req.body.reps === undefined && req.body.metrics === undefined) {
+  if (req.body.weightKg === undefined && req.body.reps === undefined && req.body.metrics === undefined && req.body.setType === undefined) {
     const error = new Error('No fields to update');
     error.status = 400;
     throw error;
@@ -2474,12 +2623,13 @@ app.patch('/api/logs/:id', (req, res) => {
     acc[key] = rawMetrics[key];
     return acc;
   }, {});
-  db.prepare('UPDATE workout_logs SET weight_kg = ?, weight_unit = ?, reps = ?, metrics_json = ? WHERE id = ? AND user_id = ?')
+  db.prepare('UPDATE workout_logs SET weight_kg = ?, weight_unit = ?, reps = ?, metrics_json = ?, set_type = ? WHERE id = ? AND user_id = ?')
     .run(
       req.body.weightKg === undefined ? Number(log.weight_kg || 0) : Number(req.body.weightKg || 0),
       weightUnit,
       req.body.reps === undefined ? Number(log.reps || 0) : Number(req.body.reps || 0),
       JSON.stringify(metrics),
+      req.body.setType === undefined ? log.set_type : normalizeSetType(req.body.setType),
       logId,
       userId
     );
@@ -2489,13 +2639,13 @@ app.patch('/api/logs/:id', (req, res) => {
 // Dữ liệu màn hình ghi set của một bài: set của buổi này, buổi trước, kỷ lục và tuỳ chọn của bài
 function exerciseSetsPayload(userId, sessionId, exerciseId) {
   const current = all(`
-    SELECT id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at
+    SELECT id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at, set_type
     FROM workout_logs
     WHERE user_id = ? AND session_id = ? AND exercise_id = ?
     ORDER BY set_index
   `, [userId, sessionId, exerciseId]);
   const previous = all(`
-    SELECT wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at
+    SELECT wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at, wl.set_type
     FROM workout_logs wl
     JOIN workout_sessions ws ON ws.id = wl.session_id
     WHERE wl.user_id = ?
@@ -2520,7 +2670,7 @@ function exerciseSetsPayload(userId, sessionId, exerciseId) {
   const manualSets = manualSetRows.map((row) => ({ setIndex: row.set_index, manualWeightKg: row.manual_weight_kg ?? null, manualWeightLb: row.manual_weight_lb ?? null }));
   const settings = one('SELECT default_sets, default_reps FROM user_settings WHERE user_id = ?', [userId]) || {};
   const completedRows = all(`
-    SELECT wl.id, wl.session_id, wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at
+    SELECT wl.id, wl.session_id, wl.set_index, wl.weight_kg, wl.weight_unit, wl.reps, wl.metrics_json, wl.completed_at, wl.set_type
     FROM workout_logs wl
     JOIN workout_sessions ws ON ws.id = wl.session_id
     WHERE wl.user_id = ?
@@ -3026,7 +3176,7 @@ function importBackupData(userId, backup) {
       const sessionId = mapped(sessionIds, log.session_id);
       if (!sessionId || !one('SELECT id FROM exercises WHERE id = ?', [log.exercise_id])) continue;
       if (one('SELECT id FROM workout_logs WHERE session_id = ? AND exercise_id = ? AND set_index = ?', [sessionId, log.exercise_id, log.set_index])) continue;
-      db.prepare('INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(sessionId, userId, log.exercise_id, log.set_index, log.weight_kg, log.weight_unit || 'kg', log.reps, JSON.stringify(normalizeMetrics(log.metrics_json || log.metrics || {})), log.completed_at);
+      db.prepare('INSERT INTO workout_logs (session_id, user_id, exercise_id, set_index, weight_kg, weight_unit, reps, metrics_json, completed_at, set_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(sessionId, userId, log.exercise_id, log.set_index, log.weight_kg, log.weight_unit || 'kg', log.reps, JSON.stringify(normalizeMetrics(log.metrics_json || log.metrics || {})), log.completed_at, normalizeSetType(log.set_type));
     }
     for (const note of data.exerciseNotes || []) {
       if (!one('SELECT id FROM exercises WHERE id = ?', [note.exercise_id])) continue;
@@ -3130,6 +3280,8 @@ app.post('/api/backup/import', (req, res) => {
   const userId = getUserId(req);
   requireBody(['backup'], req.body);
   const scope = req.body.scope || req.body.backup?.scope || 'user';
+  if (scope === 'admin') assertAdmin(userId);
+  backups.snapshot('pre-restore');
   if (scope === 'admin') restoreAdminBackup(userId, req.body.backup);
   else importBackupData(userId, req.body.backup);
   res.json({ ok: true });
@@ -3232,6 +3384,24 @@ app.get('/api/export/excel', async (req, res) => {
   res.send(buf);
 });
 
+function createSettings(userId, fromUserId) {
+  db.prepare('INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)').run(userId);
+  const from = one('SELECT timezone, locale, default_weight_unit, clock_format FROM user_settings WHERE user_id = ?', [fromUserId]);
+  if (from) db.prepare('UPDATE user_settings SET timezone = ?, locale = ?, default_weight_unit = ?, clock_format = ? WHERE user_id = ?').run(from.timezone, from.locale, from.default_weight_unit, from.clock_format, userId);
+}
+
+installAccountRoutes(app, { db, one, all, getUserId, assertAdmin, publicUser, issueToken, hashPassword, newSessionId, closeUserEventStreams, broadcastToUser, backups, reminders, readExportTables, importBackupData, createSettings, dataDir });
+
+// Mô hình 3D lớn: nén một lần rồi giữ trong bộ nhớ
+let bodyModelGzip = null;
+app.get('/body3d.json', (req, res, next) => {
+  const file = path.join(rootDir, 'dist', 'body3d.json');
+  if (!req.acceptsEncodings('gzip') || !fs.existsSync(file)) return next();
+  bodyModelGzip ||= zlib.gzipSync(fs.readFileSync(file), { level: 9 });
+  res.set({ 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', 'Cache-Control': 'public, max-age=2592000', Vary: 'Accept-Encoding' });
+  res.send(bodyModelGzip);
+});
+
 app.use(express.static(path.join(rootDir, 'dist'), {
   setHeaders: (res, filePath) => {
     if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
@@ -3254,6 +3424,9 @@ app.use((error, req, res, next) => {
   console.error(error);
   res.status(error.status || 500).json({ error: error.message || 'Server error' });
 });
+
+backups.start();
+reminders.start();
 
 app.listen(port, () => {
   writeServerLog('info', `Gym Note listening on http://localhost:${port}`);

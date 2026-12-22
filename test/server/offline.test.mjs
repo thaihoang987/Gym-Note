@@ -22,10 +22,12 @@ test('error responses carry structured codes', async () => {
   assert.equal(invalid.data.code, 'VALIDATION');
 });
 
-test('a new login replaces the previous session', async () => {
+test('several devices stay signed in until one signs the others out', async () => {
   const a = await srv.login();
   assert.equal((await srv.call('GET', '/api/groups?userId=1', { token: a.token })).status, 200);
   const b = await srv.login();
+  assert.equal((await srv.call('GET', '/api/groups?userId=1', { token: a.token })).status, 200);
+  await srv.call('POST', '/api/devices/signout-others', { token: b.token, body: {} });
   const old = await srv.call('GET', '/api/groups?userId=1', { token: a.token });
   assert.equal(old.status, 401);
   assert.equal(old.data.code, 'SESSION_REPLACED');

@@ -8,7 +8,7 @@ const confirmOk = (page) => page.getByRole('button', { name: /^(OK|Confirm|Yes)$
 
 before(async () => {
   srv = await startServer(); app = await openApp(srv); await loginUi(app.page); token = await authToken(app.page);
-  await app.page.getByRole('button', { name: 'Schedule' }).click();
+  await app.page.getByRole('button', { name: 'Schedule', exact: true }).click();
   await app.page.waitForTimeout(400);
 });
 after(async () => { await app?.browser.close(); await srv.stop(); });
@@ -67,7 +67,8 @@ test('a session replaced by another device keeps the outbox and syncs after sign
   await addGroupUi(page, 'Charlie');
   assert.equal((await queue(page)).length, 1);
 
-  const other = await srv.login(); // thiết bị khác đăng nhập => phiên của trình duyệt bị thay thế
+  const other = await srv.login(); // thiết bị khác đăng nhập rồi đăng xuất các máy còn lại
+  await fetch(`${srv.base}/api/devices/signout-others`, { method: 'POST', headers: { Authorization: `Bearer ${other.token}` } });
   await context.setOffline(false);
   await page.getByTestId('session-replaced').waitFor({ timeout: 40000 });
   assert.match(await page.getByTestId('session-replaced').innerText(), /1 unsynced change/);
@@ -81,6 +82,6 @@ test('a session replaced by another device keeps the outbox and syncs after sign
   await until(async () => (await queue(page)).length === 0, { message: 'outbox to drain' });
 
   const stale = await fetch(`${srv.base}/api/groups?userId=1`, { headers: { Authorization: `Bearer ${other.token}` } });
-  assert.equal(stale.status, 401, 'the other device is now signed out');
+  assert.equal(stale.status, 200, 'signing in again does not sign the other device out');
   assert.deepEqual(app.page.__errors || [], []);
 });

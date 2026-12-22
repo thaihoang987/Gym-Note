@@ -28,9 +28,11 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.ico', 'pwa-192.png', 'pwa-512.png'],
       workbox: {
+        globIgnores: ['**/three.module-*.js'],
         skipWaiting: true,
         clientsClaim: true,
         cleanupOutdatedCaches: true,
+        importScripts: ['push-sw.js'],
         navigateFallback: '/index.html',
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024, // 5MB
         globPatterns: ['**/*.{js,css,html,ico,png,svg,webp}'],
@@ -48,6 +50,16 @@ export default defineConfig({
                 statuses: [0, 200]
               }
             }
+          },
+          {
+            urlPattern: ({ url }) => url.pathname.startsWith('/assets/three.module-'),
+            handler: 'CacheFirst',
+            options: { cacheName: 'body-3d-lib', expiration: { maxEntries: 2 } }
+          },
+          {
+            urlPattern: ({ url }) => url.pathname === '/body3d.json',
+            handler: 'CacheFirst',
+            options: { cacheName: 'body-model', expiration: { maxEntries: 1 }, cacheableResponse: { statuses: [200] } }
           },
           {
             urlPattern: ({ url }) => url.pathname.startsWith('/api/') && url.pathname !== '/api/health',

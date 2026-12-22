@@ -58,6 +58,12 @@ import { createT } from './i18n.js';
 import { dataStore, initDataStorage } from './data/dataStore.js';
 import { deriveSyncState, discardEntry, discardFailedEntries, entryLabelKey, exportOutboxJson, retryFailedEntries } from './data/syncState.js';
 import { BODY_HIGHLIGHTER_PATHS } from './bodyHighlighterPaths.js';
+import HomePage from './upgrade/Home.jsx';
+import Settings2 from './upgrade/Settings.jsx';
+import { Conclusion, WeekBody, ExerciseHistory, CompareScans } from './upgrade/Stats.jsx';
+import { InvitePage } from './upgrade/Members.jsx';
+import Finish, { localSummary } from './upgrade/Finish.jsx';
+import { ToastHost, ExerciseImage, showToast } from './upgrade/common.jsx';
 import { MUSCLE_DISPLAY_NAMES, MUSCLE_DISPLAY_NAMES_VI, addMuscleScore } from './muscleMapping.js';
 import {
   distanceBucket,
@@ -824,7 +830,7 @@ async function flushOfflineQueueOnce(userId) {
           newlySynced.push({ localId: Number(entry.sessionId), id: created.id });
         }
       } else if (entry.type === 'log') {
-        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, isSuperset: Boolean(entry.isSuperset), completedAt: entry.queuedAt }) });
+        await fapi(`/api/sessions/${sessionRef(entry.sessionId)}/logs`, { method: 'POST', offlineQueue: false, body: JSON.stringify({ userId, clientId: entry.localLogId ? `${userId}:${entry.localLogId}` : undefined, exerciseId: entry.exerciseId, weightKg: entry.weightKg, weightUnit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, setType: entry.setType || 'working', isSuperset: Boolean(entry.isSuperset), completedAt: entry.queuedAt }) });
       } else if (entry.type === 'logUpdate') {
         // logId là id thật ở đây: chỉnh sửa trước khi set sync xong được gập vào mục 'log' (xem addToOfflineQueue)
         await fapi(`/api/logs/${entry.logId}`, { method: 'PATCH', offlineQueue: false, body: JSON.stringify({ userId, ...(entry.patch || {}) }) });
@@ -1441,7 +1447,6 @@ function applyOfflineQueueToCachedApi(path, data) {
 }
 // ──────────────────────────────────────────────────────────────────────────────
 
-const getModeLabels = (t) => ({ FREE: t('mode_free'), FIXED: t('schedule_fixed_panel_title'), ROLLING: t('mode_free') });
 
 // Volume = weight × reps (tonnage). Hiển thị rõ đơn vị
 function formatVolume(kg) {
@@ -1452,11 +1457,7 @@ function formatVolume(kg) {
 }
 const defaultKgOptions = Array.from({ length: 121 }, (_, index) => index * 2.5);
 const defaultLbOptions = [0, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 140, 160, 180, 200, 220];
-const kgOptions = defaultKgOptions;
-const lbOptions = defaultLbOptions;
 const repOptions = Array.from({ length: 100 }, (_, index) => index + 1);
-const timeOptions = Array.from({ length: 241 }, (_, index) => index * 5);
-const distanceOptions = Array.from({ length: 401 }, (_, index) => Number((index * 0.05).toFixed(2)));
 const OPTIONAL_METRIC_DEFS = [
   { key: 'weight_kg', labelKey: 'metric_weight', unit: 'kg', type: 'weight' },
   { key: 'metric_reps', labelKey: 'metric_reps', unit: 'reps', type: 'reps' },
@@ -1728,38 +1729,6 @@ const runningPaceBeatsBucketPr = (set, prStats) => {
   const record = prStats?.paceByDistance?.[distanceBucket(distance)];
   return setBeatsPr(seconds / distance, record);
 };
-const describeSetByTemplate = (set, template, settings = {}) => {
-  const metrics = set?.metrics || {};
-  const weightValue = set?.weightKg ?? set?.weight_kg ?? 0;
-  const weightUnit = set?.weight_unit || set?.weightUnit || 'kg';
-  const weightText = Number(weightValue || 0) > 0 ? formatWeight(weightValue, weightUnit).replace(' ', '') : '';
-  const repsText = Number(set?.reps || 0) > 0 ? `${set.reps} reps` : '';
-  const timeText = formatDurationMetric(metrics);
-  const distanceText = formatDistanceMetric(metrics, settings);
-  const metricWeightText = Number(metrics.weight_kg || 0) > 0
-    ? formatWeight(metrics.weight_kg, metrics.weight_unit || weightUnit).replace(' ', '')
-    : '';
-  const sideText = metrics.side ? String(metrics.side) : '';
-  const shownMetricKeys = new Set(['duration_seconds', 'duration_unit', 'distance', 'distance_unit', 'weight_kg', 'weight_unit', 'extra_duration_seconds', 'extra_duration_unit', 'extra_distance', 'extra_distance_unit', 'extra_weight_kg', 'extra_weight_unit', 'extra_metric_reps', 'side', 'extra_side']);
-  const extraMetricText = Object.keys(metrics)
-    .filter((key) => !shownMetricKeys.has(key) && metricDef(key))
-    .map((key) => {
-      const text = formatMetricValue(key, metrics[key], settings, metrics);
-      const t = createT(settings?.locale || 'en-US');
-      return text ? `${t(metricDef(key).labelKey)}: ${text}` : '';
-    })
-    .filter(Boolean)
-    .join(' · ');
-  if (template === 'distance' || template === 'running' || template === 'cycling' || template === 'rowing') return [distanceText, timeText, metricWeightText, extraMetricText].filter(Boolean).join(' · ') || repsText || '-';
-  if (template === 'stairclimber') return [timeText, extraMetricText].filter(Boolean).join(' · ') || '-';
-  if (template === 'elliptical') return [timeText, distanceText, extraMetricText].filter(Boolean).join(' · ') || '-';
-  if (template === 'timed') return [timeText, metricWeightText || weightText, distanceText, extraMetricText].filter(Boolean).join(' · ') || '-';
-  if (template === 'mobility') return [timeText, sideText, distanceText, extraMetricText].filter(Boolean).join(' · ') || '-';
-  if (template === 'carry') return [weightText || metricWeightText, distanceText || timeText, extraMetricText].filter(Boolean).join(' · ') || '-';
-  if (template === 'bodyweight') return [repsText, metricWeightText, timeText, distanceText, extraMetricText].filter(Boolean).join(' · ') || '-';
-  const extras = [distanceText, timeText, metricWeightText, sideText, extraMetricText].filter(Boolean).join(' · ');
-  return [weightText || 'BW', repsText, extras].filter(Boolean).join(' × ').replace(' ×  · ', ' · ') || '-';
-};
 const describePrimarySetByTemplate = (set, template, settings = {}) => {
   const metrics = set?.metrics || {};
   const weightValue = set?.weightKg ?? set?.weight_kg ?? 0;
@@ -1807,12 +1776,6 @@ function parseWeightSteps(value, fallback, unit = 'kg') {
   } catch {
     return fallback;
   }
-}
-function languageKey(settings = {}) {
-  const locale = settings?.locale || fallbackDisplay.locale;
-  const map = { en: 'en-US', vi: 'vi-VN', zh: 'zh-CN', es: 'es-ES', pt: 'pt-BR', ja: 'ja-JP', ko: 'ko-KR', de: 'de-DE', fr: 'fr-FR', ru: 'ru-RU' };
-  const prefix = locale.split('-')[0];
-  return map[prefix] || 'en-US';
 }
 
 function exerciseDisplayName(exercise, settings = {}) {
@@ -2048,7 +2011,6 @@ function bustCacheIfNeeded() {
   } catch {}
 }
 const API_CACHE_GET_PATTERNS = ['/api/bootstrap', '/api/groups', '/api/routines', '/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/exercises', '/api/body-weight', '/api/body-composition', '/api/analytics', '/api/offline-sets'];
-const WORKOUT_CACHE_PATTERNS = ['/api/dashboard', '/api/history', '/api/sessions/active', '/api/sessions/', '/api/analytics'];
 
 function shouldCacheApi(path) {
   return API_CACHE_GET_PATTERNS.some((p) => path.includes(p));
@@ -3476,6 +3438,17 @@ function App() {
   const scrollRef = React.useRef(null);
   useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = 0; }, [tab]);
 
+  const inviteToken = new URLSearchParams(window.location.search).get('invite');
+  if (inviteToken) {
+    const tInvite = createT(localStorage.getItem('familyGymLocale') || navigator.language);
+    const accept = (result) => {
+      localStorage.setItem('familyGymUser', JSON.stringify(result.user));
+      sessionStorage.removeItem('familyGymUser');
+      setAuthToken(result.token, true);
+      window.location.replace('/');
+    };
+    return <LangContext.Provider value={tInvite}><InvitePage token={inviteToken} onLogin={accept} /></LangContext.Provider>;
+  }
   if (!user) return <Login onLogin={setUser} />;
   if (!boot && !isServerOnline) {
     // Offline và chưa có cached data
@@ -3583,14 +3556,15 @@ function App() {
           </ErrorBoundary>
         ) : (
           <ErrorBoundary key={tab} t={t}>
-            <Header user={user} boot={boot} onLogout={() => { localStorage.removeItem('familyGymUser'); sessionStorage.removeItem('familyGymUser'); clearAuthToken(); setUser(null); }} />
+            <Header user={user} boot={boot} onOpenSettings={() => setTab('settings')} />
+            {boot.storeLooksEmpty && <div className="mb-3 rounded-lg bg-red-100 px-3 py-2 text-sm font-bold text-red-800">{t('u_store_empty')}</div>}
             {syncMsg && <div className="mx-4 mt-2 rounded-lg bg-emerald-100 px-3 py-2 text-sm font-semibold text-emerald-800 cursor-pointer" onClick={() => setSyncMsg('')}>{syncMsg} ✕</div>}
-            {tab === 'home' && <Dashboard userId={user.id} onStart={startWorkout} refresh={refresh} settings={boot.settings} onChanged={() => setRefresh((v) => v + 1)} />}
+            {tab === 'home' && <HomePage userId={user.id} onStart={startWorkout} refresh={refresh} settings={boot.settings} onChanged={() => setRefresh((v) => v + 1)} onNavigate={setTab} />}
             {tab === 'start' && <StartWorkoutPage userId={user.id} onStart={startWorkout} refresh={refresh} settings={boot.settings} />}
             {tab === 'library' && <ExerciseLibrary userId={user.id} settings={boot.settings} />}
             {tab === 'builder' && <Builder userId={user.id} boot={boot} onStart={startWorkout} onChanged={() => setRefresh((v) => v + 1)} />}
             {tab === 'analytics' && <Analytics userId={user.id} settings={boot.settings} />}
-            {tab === 'settings' && <SettingsPage userId={user.id} boot={boot} onChanged={() => setRefresh((v) => v + 1)} />}
+            {tab === 'settings' && <Settings2 userId={user.id} boot={boot} onChanged={() => setRefresh((v) => v + 1)} onLogout={logoutNow} />}
           </ErrorBoundary>
         )}
       </main>
@@ -3619,6 +3593,7 @@ function App() {
           ))}
         </div>
       </nav>
+      <ToastHost />
     </div>
     </LangContext.Provider>
   );
@@ -3834,33 +3809,10 @@ function SessionReplacedScreen({ user, onLogout }) {
   );
 }
 
-function Header({ user, boot, onLogout }) {
+function Header({ user, boot, onOpenSettings }) {
   const t = useLang();
   const [now, setNow] = useState(new Date());
-  const [open, setOpen] = useState(false);
   const { online: serverOnline } = useServerStatus();
-  const menuRef = React.useRef(null);
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(id);
-  }, []);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const closeMenu = (event) => {
-      if (menuRef.current && !menuRef.current.contains(event.target)) setOpen(false);
-    };
-    const closeOnEscape = (event) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('pointerdown', closeMenu);
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('pointerdown', closeMenu);
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [open]);
 
   const dialog = useAppDialog();
   const runtime = useSyncRuntime();
@@ -3870,12 +3822,6 @@ function Header({ user, boot, onLogout }) {
   }, [user.id, serverOnline, now, runtime.flushing, runtime.authBlocked]);
   const sync = deriveSyncState({ online: serverOnline, flushing: runtime.flushing, authBlocked: runtime.authBlocked, entries });
 
-  const logout = async () => {
-    // Hàng đợi chưa gửi được GIỮ LẠI khi đăng xuất và gửi tiếp ở lần đăng nhập sau; báo cho người dùng biết
-    if (entries.length > 0 && !(await dialog.confirm(t('sync_logout_warning', entries.length)))) return;
-    onLogout();
-  };
-
   useEffect(() => {
     const onDropped = (event) => dialog.alert(t('sync_dropped', event.detail?.count || 0));
     window.addEventListener('gym-sync-dropped', onDropped);
@@ -3883,281 +3829,31 @@ function Header({ user, boot, onLogout }) {
   }, [dialog, t]);
 
   return (
-    <header className="mb-5 flex items-center justify-between">
+    <header className="mb-4 flex items-center justify-between">
       <div>
-        <p className="text-sm text-teal-950">{formatDateTime(now, boot.settings, { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</p>
+        <p className="text-sm text-teal-950">{formatDateTime(now, boot.settings, { weekday: 'long', day: '2-digit', month: '2-digit' })}</p>
         <div className="flex items-center gap-2 flex-wrap">
           <h1 className="text-2xl font-bold">{user.name}</h1>
-          <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${serverOnline ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}
-            title={serverOnline ? t('server_connecting') : t('server_disconnected')}
-          >
+          <button type="button" onClick={() => setSyncOpen(true)} className={`status-pill ${serverOnline ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`} title={t('sync_center_title')}>
             <span className={`h-1.5 w-1.5 rounded-full ${serverOnline ? 'bg-emerald-500' : 'bg-amber-500'}`} />
             {serverOnline ? t('status_online') : t('status_offline')}
-          </span>
+          </button>
           {sync.state !== 'ok' && (sync.state !== 'offline' || sync.total > 0) && (
-            <button
-              type="button"
-              data-testid="sync-badge"
-              onClick={() => setSyncOpen(true)}
-              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${sync.state === 'error' || sync.state === 'auth' ? 'bg-red-100 text-red-700' : 'bg-sky-100 text-sky-700'}`}
-              title={t('sync_center_title')}
-            >
+            <button type="button" data-testid="sync-badge" onClick={() => setSyncOpen(true)} className={`status-pill ${sync.state === 'error' || sync.state === 'auth' ? 'bg-red-100 text-red-700' : 'bg-sky-100 text-sky-700'}`} title={t('sync_center_title')}>
               {sync.state === 'error' ? '⚠' : sync.state === 'auth' ? '🔒' : '⟲'} {t(`sync_state_${sync.state}`, sync.state === 'error' ? sync.failed : sync.total)}
             </button>
           )}
         </div>
-        <p className="text-sm text-teal-950">{getModeLabels(t)[boot.settings.schedule_mode]} · {t('exercises_count', boot.exerciseCount)}</p>
       </div>
-      <div className="relative flex flex-col items-center" ref={menuRef}>
-        <button onClick={() => setOpen((current) => !current)} className="grid h-12 w-12 place-items-center overflow-hidden rounded-full bg-emerald-500 text-green-950 font-bold">
-          {avatarContent(user.avatar)}
-        </button>
-        <span className="mt-0.5 text-[10px] font-semibold text-slate-400">{`v${__APP_VERSION__}`}</span>
-        {open && (
-          <div className="avatar-menu">
-            <button onClick={logout}><LogOut size={17} /> {t('logout')}</button>
-          </div>
-        )}
-      </div>
+      <button type="button" aria-label={t('nav_settings')} onClick={onOpenSettings} className="grid h-12 w-12 place-items-center overflow-hidden rounded-full bg-emerald-500 text-green-950 font-bold">
+        {avatarContent(user.avatar)}
+      </button>
       {syncOpen && <SyncCenter userId={user.id} online={serverOnline} onClose={() => setSyncOpen(false)} />}
     </header>
   );
 }
 
-function Dashboard({ userId, onStart, refresh, settings, onChanged }) {
-  // Local state trực tiếp — tránh gymStore timing issues
-  const [data, setData] = useState(() => {
-    const cached = readApiCache(`/api/dashboard?userId=${userId}`);
-    return cached || null;
-  });
-  const storeGroups = useGymStore(userId, (s) => s.groups || []);
-  const groups = applyOfflineGroupMutations(userId, storeGroups);
-  const routines = useGymStore(userId, (s) => s.routines || []);
-  const rules = useGymStore(userId, (s) => s.scheduleRules || []);
-  const routineData = { routines, rules };
-  const [activeSession, setActiveSession] = useState(null);
-  const [clock, setClock] = useState(new Date());
 
-  const loadAll = React.useCallback(async () => {
-    await syncPendingBeforeCatalogLoad(userId);
-    const [dash] = await Promise.all([
-      api(`/api/dashboard?userId=${userId}`).catch(() => null),
-      api(`/api/groups?userId=${userId}`).catch(() => {}),
-      api(`/api/routines?userId=${userId}`).catch(() => {}),
-      api(`/api/sessions/active?userId=${userId}`).then(setActiveSession).catch(() => {})
-    ]);
-    if (dash) {
-      setData(dash);
-    } else {
-      // fallback: nếu offline, đọc từ cache + apply offline state
-      const cached = readApiCache(`/api/dashboard?userId=${userId}`);
-      if (cached) setData(applyOfflineQueueToCachedApi(`/api/dashboard?userId=${userId}`, cached));
-    }
-  }, [userId]);
-
-  useEffect(() => { loadAll(); }, [userId, refresh]);
-
-  // Live sync: tự refresh khi máy khác cập nhật data
-  useLiveSync(userId, loadAll);
-  useEffect(() => {
-    const id = setInterval(() => setClock(new Date()), 1000);
-    return () => clearInterval(id);
-  }, []);
-
-  const startRoutine = async (routine, initialIndex = 0, initialView = 'list') => {
-    // Kiểm tra đã có buổi tập active cho routine này hôm nay chưa
-    const active = await api(`/api/sessions/active?userId=${userId}`).catch(() => null);
-    const existing = active?.sessions?.find((s) => s.session.routine_id === routine.id);
-    if (existing) {
-      onStart({ sessionId: existing.session.id, initialIndex, initialView });
-      return;
-    }
-    const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ userId, routineId: routine.id, scheduleMode: 'FREE' }) });
-    onStart({ sessionId: session.id, initialIndex, initialView });
-  };
-  const startGroup = async (group) => {
-    const active = await api(`/api/sessions/active?userId=${userId}`).catch(() => null);
-    const existing = active?.sessions?.find((s) => s.session.group_id === group.id);
-    if (existing) {
-      onStart({ sessionId: existing.session.id });
-      return;
-    }
-    const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ userId, groupId: group.id, scheduleMode: 'FREE' }) });
-    onStart({ sessionId: session.id });
-  };
-
-  const suggestion = data?.suggestion;
-  const todaySummary = data?.todaySummary || [];
-  const removeHistoryItem = async (sessionId) => {
-    setData((current) => current ? {
-      ...current,
-      recentHistory: (current.recentHistory || []).filter((row) => row.id !== sessionId)
-    } : current);
-    try {
-      const nextDashboard = await api(`/api/dashboard?userId=${userId}`);
-      setData(nextDashboard);
-    } catch {
-      // Offline → giữ optimistic state
-    }
-    onChanged?.();
-  };
-  return (
-    <section className="space-y-5">
-      {suggestion?.mode !== 'FREE' && <TodayWorkoutCard suggestion={suggestion} clock={clock} todaySummary={todaySummary} onStartRoutine={startRoutine} settings={settings} activeSession={activeSession} userId={userId} onChanged={loadAll} />}
-      <FreeTraining routines={routineData.routines} groups={groups} onStartRoutine={startRoutine} onStartGroup={startGroup} />
-      <BodyWeightInput userId={userId} settings={settings} />
-      <ActivityCalendar calendar={data?.activityCalendar || []} history={data?.recentHistory || []} settings={settings} />
-      <WeeklyStatsCard
-        stats={data?.weeklyStats}
-        settings={settings}
-        suggestion={suggestion}
-        history={data?.recentHistory || []}
-        routines={routineData.routines}
-        rules={routineData.rules}
-        userId={userId}
-      />
-      <HistoryList userId={userId} history={data?.recentHistory || []} onDeleted={removeHistoryItem} settings={settings} />
-    </section>
-  );
-}
-
-// A weight-history row is editable inline (tap the number to switch to an input) rather than
-// through a separate form — this is the "auto-filled" number a scan writes into body_weight_logs
-// (see POST /api/body-composition on the server), and since OCR can misread it, correcting it
-// needs to be at least as easy as the read itself.
-function BodyWeightHistoryRow({ row, settings, onSaved, onOpenReport }) {
-  const t = useLang();
-  const dialog = useAppDialog();
-  const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState(String(row.weight));
-
-  const save = async () => {
-    const next = Number(value);
-    if (!Number.isFinite(next) || next <= 0 || next === row.weight) { setEditing(false); return; }
-    await api(`/api/body-weight/${row.id}`, { method: 'PATCH', body: JSON.stringify({ weight: next, unit: row.unit }) });
-    setEditing(false);
-    onSaved();
-  };
-
-  // Removes only this weight entry — for a scan-derived row (source_composition_id set), the
-  // underlying report itself is untouched and still reachable via "view latest scan"; deleting the
-  // full report is a separate action on the report page (see BodyCompositionReportPage).
-  const remove = async () => {
-    if (!(await dialog.confirm(t('bw_confirm_delete')))) return;
-    await api(`/api/body-weight/${row.id}`, { method: 'DELETE' });
-    onSaved();
-  };
-
-  if (editing) {
-    return (
-      <div className="grid grid-cols-[1fr_auto_auto] items-center gap-2 border-b border-stone-100 py-2 text-sm last:border-b-0">
-        <span className="font-semibold text-slate-700">{formatDate(row.logged_at, settings)}</span>
-        <input
-          className="input compact-input w-20"
-          type="number"
-          step="0.1"
-          autoFocus
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && save()}
-        />
-        <button className="icon-btn" onClick={save}><Check size={16} /></button>
-      </div>
-    );
-  }
-
-  return (
-    <div className="grid grid-cols-[1fr_auto_auto_auto] items-center gap-2 border-b border-stone-100 py-2 text-sm last:border-b-0">
-      <span className="font-semibold text-slate-700">{formatDate(row.logged_at, settings)}{row.syncStatus === 'pending' && <span className="ml-1 shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-700" title="Pending sync" data-testid="pending-badge">⟲</span>}</span>
-      <button type="button" className="font-black text-slate-950" title={t('bw_edit')} onClick={() => setEditing(true)}>
-        {row.weight} {row.unit}
-      </button>
-      {row.source_composition_id
-        ? <button type="button" className="icon-btn" title={t('bodycomp_view_report')} onClick={onOpenReport}><ChevronRight size={16} /></button>
-        : <span className="w-9" />}
-      <button type="button" className="icon-btn text-red-600" title={t('bw_delete')} onClick={remove}><Trash2 size={16} /></button>
-    </div>
-  );
-}
-
-function BodyWeightInput({ userId, settings }) {
-  const t = useLang();
-  const [weight, setWeight] = useState('');
-  const [unit, setUnit] = useState(settings.default_weight_unit || 'kg');
-  const [history, setHistory] = useState([]);
-  const [scanOpen, setScanOpen] = useState(false);
-  const [compLogs, setCompLogs] = useState([]);
-  const [reportIndex, setReportIndex] = useState(null);
-  const loadHistory = () => api(`/api/body-weight/recent?userId=${userId}`).then(setHistory).catch(() => {});
-  const loadCompLogs = () => api(`/api/body-composition?userId=${userId}`).then(setCompLogs).catch(() => {});
-  useEffect(() => {
-    loadHistory();
-    loadCompLogs();
-  }, [userId]);
-  const save = async () => {
-    if (!weight) return;
-    await api('/api/body-weight', { method: 'POST', body: JSON.stringify({ userId, weight: Number(weight), unit }) });
-    setWeight('');
-    loadHistory();
-  };
-  const openReportFor = (compositionId) => {
-    const index = compLogs.findIndex((r) => r.id === compositionId);
-    if (index !== -1) setReportIndex(index);
-  };
-  return (
-    <div className="panel body-weight-card">
-      <div className="body-weight-panel">
-        <div className="min-w-0">
-          <label className="label">{t('bw_label')}</label>
-          <input className="input compact-input" type="number" step="0.1" value={weight} onChange={(e) => setWeight(e.target.value)} placeholder="72.5" />
-        </div>
-        <select className="input body-weight-unit compact-input" value={unit} onChange={(e) => setUnit(e.target.value)}>
-          <option value="kg">kg</option>
-          <option value="lb">lb</option>
-        </select>
-        <button className="icon-btn" onClick={save}><Check /></button>
-        <button className="icon-btn" title={t('bodycomp_scan_pick')} onClick={() => setScanOpen(true)}><Camera /></button>
-        {compLogs.length > 0 && (
-          <button className="icon-btn" title={t('bodycomp_view_latest')} onClick={() => setReportIndex(compLogs.length - 1)}><Eye /></button>
-        )}
-      </div>
-      <div className="weight-history">
-        <div className="grid grid-cols-[1fr_auto] border-b border-stone-200 pb-1 text-xs font-bold uppercase text-slate-500">
-          <span>{t('bw_date')}</span>
-          <span>{t('bw_weight')}</span>
-        </div>
-        {history.length === 0 && <p className="py-2 text-sm text-slate-600">{t('bw_no_history')}</p>}
-        {/* Capped to ~6 rows tall with scroll for the rest — this list grows unbounded over months
-            of scans/weigh-ins, and showing all of it inline used to push the rest of the dashboard
-            far down the page. */}
-        <div className="max-h-64 overflow-y-auto">
-          {history.map((row) => (
-            <BodyWeightHistoryRow
-              key={row.id}
-              row={row}
-              settings={settings}
-              onSaved={loadHistory}
-              onOpenReport={() => openReportFor(row.source_composition_id)}
-            />
-          ))}
-        </div>
-      </div>
-      {scanOpen && <BodyCompositionScanModal userId={userId} onClose={() => setScanOpen(false)} onSaved={() => { loadHistory(); loadCompLogs(); }} />}
-      {reportIndex !== null && (
-        <BodyCompositionReportPage
-          userId={userId}
-          settings={settings}
-          logs={compLogs}
-          index={reportIndex}
-          onNavigate={setReportIndex}
-          onClose={() => setReportIndex(null)}
-          onDeleted={() => { loadHistory(); loadCompLogs(); }}
-        />
-      )}
-    </div>
-  );
-}
 
 function BodyCompMetricCard({ label, value, unit, grade, gradeOptions, onChangeValue, onChangeGrade, flagTitle }) {
   const [open, setOpen] = useState(false);
@@ -4471,282 +4167,9 @@ function BodyCompositionScanModal({ userId, onClose, onSaved }) {
   );
 }
 
-function WeeklyGoalCard({ suggestion, clock, settings, onStartRoutine, userId, onChanged }) {
-  const t = useLang();
-  const dialog = useAppDialog();
-  const weekly = suggestion?.weekly || [];
-  const total = weekly.length;
-  const doneCount = weekly.filter((r) => Number(r.completedCount || 0) > 0).length;
-  const resetWeek = async () => {
-    if (!(await dialog.confirm(t('weekly_reset_confirm')))) return;
-    try {
-      await api(`/api/weekly/reset?userId=${userId}`, { method: 'POST', body: JSON.stringify({ userId }) });
-      onChanged?.();
-    } catch {
-      // offline: queue đã được thêm trong api() fallback
-      onChanged?.();
-    }
-  };
-  const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
-  const allDone = total > 0 && doneCount === total;
 
-  return (
-    <div className="overflow-hidden rounded-2xl" style={{
-      background: allDone
-        ? 'linear-gradient(135deg,#064e3b,#065f46,#047857)'
-        : 'linear-gradient(135deg,#064e3b 0%,#065f46 60%,#1e3a5f 100%)',
-      boxShadow: '0 8px 32px rgba(6,78,59,0.4)'
-    }}>
-      {/* Header */}
-      <div className="px-5 pt-5 pb-3">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-widest text-emerald-400">{formatTime(clock, settings)}</p>
-            <h2 className="mt-1 text-2xl font-black text-white">{t('schedule_rolling_panel_title')}</h2>
-          </div>
-          <div className="flex items-center gap-2">
-            {doneCount > 0 && (
-              <button onClick={resetWeek}
-                className="rounded-full bg-white/10 px-3 py-1.5 text-xs font-bold text-white/80 backdrop-blur transition hover:bg-white/20"
-              >⟲ {t('weekly_reset')}</button>
-            )}
-            <div className="grid h-12 w-12 place-items-center rounded-2xl bg-white/10 backdrop-blur">
-              <CalendarDays size={22} className="text-emerald-300" />
-            </div>
-          </div>
-        </div>
 
-        {/* Stats row */}
-        <div className="mt-4 grid grid-cols-3 gap-3">
-          <div className="rounded-xl bg-white/10 p-3 text-center backdrop-blur">
-            <p className="text-2xl font-black text-white">{doneCount}</p>
-            <p className="mt-0.5 text-[11px] text-emerald-300">{t('weekly_done')}</p>
-          </div>
-          <div className="rounded-xl bg-white/10 p-3 text-center backdrop-blur">
-            <p className="text-2xl font-black text-white">{total - doneCount}</p>
-            <p className="mt-0.5 text-[11px] text-emerald-300">Còn lại</p>
-          </div>
-          <div className="rounded-xl p-3 text-center backdrop-blur" style={{background: allDone ? 'rgba(52,211,153,0.25)' : 'rgba(255,255,255,0.10)'}}>
-            <p className={`text-2xl font-black ${allDone ? 'text-emerald-300' : 'text-white'}`}>{pct}%</p>
-            <p className="mt-0.5 text-[11px] text-emerald-300">{t('weekly_progress')}</p>
-          </div>
-        </div>
 
-        {/* Progress bar */}
-        <div className="mt-3 h-2 overflow-hidden rounded-full bg-white/10">
-          <div className="h-full rounded-full transition-all duration-700 ease-out"
-            style={{
-              width: `${pct}%`,
-              background: allDone
-                ? 'linear-gradient(90deg,#6ee7b7,#34d399)'
-                : 'linear-gradient(90deg,#6ee7b7,#10b981)',
-              boxShadow: allDone ? '0 0 8px #34d399' : 'none'
-            }}
-          />
-        </div>
-      </div>
-
-      {/* Routine list */}
-      {total === 0 ? (
-        <div className="px-5 pb-5">
-          <p className="rounded-xl bg-white/8 p-3 text-sm text-emerald-200">{t('today_go_schedule')}</p>
-        </div>
-      ) : (
-        <div className="space-y-px">
-          {weekly.map((routine, i) => {
-            const count = Number(routine.completedCount || 0);
-            const done = count > 0;
-            const exerciseCount = Array.isArray(routine.exercises) ? routine.exercises.length : (routine.exercise_count || 0);
-            const ws = routine.weekStats || {};
-            const diffPct = ws.volumeDiffPct;
-            const hasDiff = diffPct !== null && diffPct !== undefined && Number(ws.prevVolumeKg || 0) > 0;
-            return (
-              <div key={routine.id} className={`px-5 py-3 ${i === weekly.length - 1 ? 'pb-5' : ''} ${done ? 'bg-white/5' : ''}`}>
-                <div className="flex items-center gap-3">
-                  {/* Tick circle */}
-                  <div className={`grid h-9 w-9 shrink-0 place-items-center rounded-full transition-all ${done ? 'bg-emerald-400 shadow-lg shadow-emerald-900/50' : 'border-2 border-white/20'}`}>
-                    {done ? <Check size={17} className="text-emerald-900" strokeWidth={3} /> : <span className="text-xs font-black text-white/30">{i + 1}</span>}
-                  </div>
-                  {/* Name + info */}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-bold text-white leading-tight">{routine.name}</span>
-                      {count > 1 && <span className="rounded-full bg-emerald-500/30 px-1.5 py-0.5 text-[10px] font-black text-emerald-300">×{count}</span>}
-                      {hasDiff && (
-                        <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-black ${diffPct >= 0 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'}`}>
-                          {diffPct >= 0 ? '↑' : '↓'}{Math.abs(diffPct)}%
-                        </span>
-                      )}
-                    </div>
-                    {done && Number(ws.totalSets || 0) > 0 ? (
-                      <p className="mt-0.5 text-xs text-emerald-300/70">
-                        {ws.totalSets} sets{Number(ws.volumeKg || 0) > 0 ? ` · ${formatVolume(ws.volumeKg)}` : ''}{Number(ws.maxWeight || 0) > 0 ? ` · max ${ws.maxWeight}kg` : ''}
-                      </p>
-                    ) : (
-                      <p className="mt-0.5 text-xs text-white/40">
-                        {exerciseCount > 0 ? `${exerciseCount} ${t('bài')}` : ''}{hasDiff && Number(ws.prevVolumeKg || 0) > 0 ? ` · tuần trước ${ws.prevVolumeKg} kg` : ''}
-                      </p>
-                    )}
-                  </div>
-                  {/* Action */}
-                  <button onClick={() => onStartRoutine(routine)}
-                    className={`shrink-0 rounded-full px-4 py-2 text-xs font-black transition-all active:scale-95 ${done ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30' : 'bg-[#f05a28] text-white shadow-md shadow-orange-900/40 hover:bg-[#d94f23]'}`}>
-                    {done
-                      ? <span className="flex items-center gap-1"><Play size={10} fill="currentColor" /> {t('weekly_repeat')}</span>
-                      : <span className="flex items-center gap-1"><Play size={11} fill="currentColor" /> {t('start_exercise')}</span>}
-                  </button>
-                </div>
-                {/* Per-exercise breakdown */}
-                {done && (ws.exercises?.length || 0) > 0 && (
-                  <details className="mt-2 ml-12">
-                    <summary className="flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-emerald-400/70 hover:text-emerald-300">
-                      <ChevronRight size={12} className="details-chevron transition-transform" />
-                      {(ws.exercises || []).length} bài tập
-                    </summary>
-                    <div className="mt-2 space-y-1.5">
-                      {(ws.exercises || []).map((ex) => (
-                        <div key={ex.id} className="flex items-center gap-2 rounded-lg bg-white/5 px-3 py-2">
-                          <GifThumb exercise={ex} className="h-8 w-8" bg="bg-white/10" />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-bold text-white/90 leading-tight truncate">{ex.name}</p>
-                            <p className="text-[10px] text-emerald-300/60">
-                              {ex.totalSets} {t('set')} · {ex.totalReps} reps{ex.maxWeight > 0 ? ` · max ${ex.maxWeight}kg` : ''}
-                            </p>
-                          </div>
-                          {ex.volumeKg > 0 && <span className="shrink-0 text-[11px] font-black text-emerald-300">{formatVolume(ex.volumeKg)}</span>}
-                        </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TodayWorkoutCard({ suggestion, clock, todaySummary, onStartRoutine, settings, activeSession, userId, onChanged }) {
-  const t = useLang();
-  const summaryByExercise = new Map(todaySummary.map((row) => [row.exercise_id, row]));
-  const routine = suggestion?.routine;
-  const doneCount = (routine?.exercises || []).filter((exercise) => summaryByExercise.has(exercise.id)).length || 0;
-  const exerciseIndexById = new Map((routine?.exercises || []).map((exercise, index) => [exercise.id, index]));
-  // Có buổi tập đang dở cho routine hôm nay không?
-  const hasActiveSession = activeSession?.sessions?.some((s) => s.session.routine_id === routine?.id);
-
-  return (
-    <div className="panel-green">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="text-sm text-emerald-200">{formatTime(clock, settings)}</p>
-          <h2 className="mt-1 text-2xl font-bold">{
-            !suggestion ? t('today_title') :
-            suggestion.mode === 'FREE' ? t('mode_free') :
-            suggestion.routine ? t('today_title') :
-            t('no_session')
-          }</h2>
-          <p className="mt-2 text-sm text-emerald-200">
-            {routine ? `${routine.name} · ${routine.groups.length} Group · ${routine.exercises.length} ${t('bài')}` : t('today_no_routine')}
-          </p>
-        </div>
-        <CalendarDays size={34} />
-      </div>
-
-      {routine ? (
-        <div className="mt-5 space-y-4">
-          <div className="rounded-lg bg-white/8 p-3">
-            <p className="text-sm text-emerald-200">{t('today_progress')}</p>
-            <p className="mt-1 text-xl font-bold">{t('logged_count', doneCount, (routine?.exercises || []).length)}</p>
-            <p className="mt-1 text-sm text-emerald-200">
-              {todaySummary.length ? `${todaySummary.reduce((sum, row) => sum + Number(row.sets || 0), 0)} ${t('set')} · ${todaySummary.reduce((sum, row) => sum + Number(row.total_reps || 0), 0)} reps` : t('today_no_result')}
-            </p>
-          </div>
-          <div className="grid gap-3 md:grid-cols-2">
-            {routine.groups.map((group) => (
-              <div key={group.id} className="rounded-lg border border-white/20 p-3" style={{background:'rgba(255,255,255,0.06)'}}>
-                <strong className="text-sm">{group.name}</strong>
-                <div className="mt-2 space-y-2">
-                  {(group.exercises || []).map((exercise) => {
-                    const summary = summaryByExercise.get(exercise.id);
-                    const done = Boolean(summary);
-                    return (
-                      <button
-                        key={exercise.id}
-                        className={`flex w-full items-center gap-2 rounded-lg border p-2 text-left ${done ? 'border-emerald-300 bg-emerald-50' : 'border-orange-200 bg-orange-50'}`}
-                        onClick={() => onStartRoutine(routine, exerciseIndexById.get(exercise.id) || 0, 'exercise')}
-                      >
-                        <GifThumb exercise={exercise} />
-                        <div className="min-w-0 flex-1">
-                          <p className={`text-sm font-bold leading-tight ${done ? 'text-emerald-900' : 'text-orange-900'}`}>{exercise.name}</p>
-                          <p className={`mt-0.5 text-xs font-semibold ${done ? 'text-emerald-700' : 'text-orange-700'}`}>
-                            {done ? `${t('sets_logged', summary.sets)} · max ${summary.max_weight} kg` : t('today_not_done')}
-                          </p>
-                        </div>
-                        <span className={`shrink-0 rounded px-3 py-1 text-xs font-black ${done ? 'bg-emerald-600 text-white' : 'bg-[#f05a28] text-white'}`}>
-                          {done ? t('continue_exercise') : t('start_exercise')}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-          <button className="primary-light" onClick={() => onStartRoutine(routine)}>
-            {hasActiveSession ? t('today_continue') : doneCount > 0 ? t('today_continue') : t('today_start')}
-          </button>
-        </div>
-      ) : (
-        <p className="mt-5 rounded-lg bg-white/8 p-3 text-sm text-emerald-100">{t('today_go_schedule')}</p>
-      )}
-    </div>
-  );
-}
-
-function FreeTraining({ routines, groups, onStartRoutine, onStartGroup }) {
-  const t = useLang();
-  return (
-    <div className="panel">
-      <h2 className="section-title">{t('free_title')}</h2>
-      <div className="space-y-4">
-        <FreeTrainingSection title={t('free_routines')} items={routines} empty={t('free_no_routine')} onStart={onStartRoutine} />
-        <FreeTrainingSection title={t('free_groups')} items={groups} empty={t('free_no_group')} onStart={onStartGroup} />
-      </div>
-    </div>
-  );
-}
-
-function FreeTrainingSection({ title, items, empty, onStart }) {
-  const t = useLang();
-  return (
-    <div>
-      <h3 className="mb-2 text-sm font-bold text-teal-950">{title}</h3>
-      <div className="grid gap-2 md:grid-cols-2">
-        {items.length === 0 && <p className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-500">{empty}</p>}
-        {items.map((item) => {
-          const thumbs = (item.exercises || []).slice(0, 4);
-          return (
-            <button key={item.id} className="rounded-lg border border-slate-200 bg-white p-3 text-left" onClick={() => onStart(item)}>
-              <div className="flex items-center gap-3">
-                <GifThumb exercise={thumbs[0]} autoplay className="h-14 w-14" rounded="rounded-md" bg="bg-slate-50 ring-1 ring-slate-200" />
-                <div className="min-w-0 flex-1">
-                  <p className="font-bold text-slate-950">{item.name}</p>
-                  <p className="text-sm text-teal-950">{t('exercises', (item.exercises || []).length)}</p>
-                </div>
-                <div className="flex -space-x-2">
-                  {thumbs.map((exercise) => <GifThumb key={exercise.id} exercise={exercise} className="h-9 w-9" rounded="rounded-full" bg="border-2 border-white bg-slate-50" />)}
-                </div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
 
 function StartWorkoutPage({ userId, onStart, refresh, settings }) {
   const t = useLang();
@@ -4823,22 +4246,21 @@ function StartWorkoutPage({ userId, onStart, refresh, settings }) {
                         <h3 className="font-black text-slate-950">{group.name}</h3>
                         <span className="text-xs font-bold text-slate-500">{t('builder_exercises_count', (group.exercises || []).length)}</span>
                       </div>
-                      <div className="grid gap-2">
+                      <div className="ugrid">
                         {(group.exercises || []).map((exercise) => (
                           <button
                             key={`${active.session.id}-${group.id}-${exercise.id}-${exercise.workoutIndex}`}
-                            className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left ${exercise.completedSets ? 'border-emerald-300 bg-emerald-50' : 'border-orange-200 bg-orange-50'}`}
+                            type="button"
+                            className={`utile ${exercise.completedSets ? 'ok' : ''}`}
                             onClick={() => onStart({ sessionId: active.session.id, initialIndex: exercise.workoutIndex, initialView: 'exercise' })}
                           >
-                            <GifThumb exercise={exercise} />
-                            <div className="min-w-0 flex-1">
-                              <p className="break-words font-bold leading-snug">{exercise.name}</p>
-                              <p className={`mt-0.5 text-sm font-semibold ${exercise.completedSets ? 'text-emerald-800' : 'text-orange-800'}`}>
-                                {exercise.completedSets ? t('exercise_set_done', exercise.completedSets) : t('exercise_not_done')} · {exercise.target}
-                              </p>
-                            </div>
-                            <span className={`shrink-0 rounded px-2 py-1 text-xs font-black ${exercise.completedSets ? 'bg-emerald-600 text-white' : 'bg-[#f05a28] text-white'}`}>
-                              {exercise.completedSets ? t('continue_exercise') : t('start_exercise')}
+                            <ExerciseImage exercise={exercise} showName />
+                            {Boolean(exercise.completedSets) && <em>✓</em>}
+                            <span>
+                              {exercise.name}
+                              <small className={`block font-semibold ${exercise.completedSets ? 'text-emerald-700' : 'text-orange-700'}`}>
+                                {exercise.completedSets ? t('exercise_set_done', exercise.completedSets) : t('exercise_not_done')}
+                              </small>
                             </span>
                           </button>
                         ))}
@@ -4865,621 +4287,8 @@ function StartWorkoutPage({ userId, onStart, refresh, settings }) {
   );
 }
 
-function ActivityCalendar({ calendar, history, settings }) {
-  const t = useLang();
-  const [tip, setTip] = useState(null);
-  const byDay = new Map(calendar.map((row) => [row.day, row]));
-  const freeSessionName = t('history_free_session');
-  const total = calendar.reduce((sum, row) => sum + Number(row.total || 0), 0);
-  const bars = history.slice(0, 3);
 
-  // Colors for the legend/bars are assigned by order of first appearance among these (max 3)
-  // entries, not by hashing the name — a hash can put two different names in similarly-toned slots
-  // of the palette purely by chance (e.g. two different reds), which is exactly what happened with
-  // real workout-split names. Positional assignment guarantees the visible entries are always as
-  // distinct as the palette's first 3 colors. The day-grid dots below look up this same map so a
-  // given name's color stays consistent between the bars and the calendar — any other activity name
-  // that only appears on a day outside the top 3 (not shown in the legend) still falls back to the
-  // hash, since there's nothing for it to visually clash against.
-  const colorForName = new Map();
-  for (const row of bars) {
-    const name = row.routine_name || row.group_name || freeSessionName;
-    if (!colorForName.has(name)) colorForName.set(name, DISTINCT_ACTIVITY_COLORS[colorForName.size % DISTINCT_ACTIVITY_COLORS.length]);
-  }
-  const colorFor = (name) => colorForName.get(name) || stableColorForName(name);
 
-  const historyByDay = new Map();
-  for (const row of history) {
-    const date = parseServerDate(row.completed_at);
-    if (!date) continue;
-    const key = localIsoDate(date);
-    const name = row.routine_name || row.group_name || freeSessionName;
-    const list = historyByDay.get(key) || [];
-    list.push({ ...row, activityName: row.isSuperset ? `⚡ ${name}` : name, color: colorFor(name) });
-    historyByDay.set(key, list);
-  }
-  const cells = [];
-  const today = new Date();
-  const start = new Date(today);
-  const offset = today.getDay() === 0 ? -27 : 1 - today.getDay() - 21;
-  start.setDate(today.getDate() + offset);
-  for (let i = 0; i < 28; i += 1) {
-    const date = new Date(start);
-    date.setDate(start.getDate() + i);
-    const iso = localIsoDate(date);
-    const activities = historyByDay.get(iso) || [];
-    cells.push({ iso, date, data: byDay.get(iso), activities });
-  }
-  const legend = [];
-  const legendKeys = new Set();
-  for (const row of bars) {
-    const name = row.routine_name || row.group_name || freeSessionName;
-    if (legendKeys.has(name)) continue;
-    legendKeys.add(name);
-    legend.push({ name, color: colorFor(name) });
-  }
-
-  return (
-    <div className="panel">
-      <div className="grid grid-cols-[120px_1fr] gap-4 md:grid-cols-[150px_240px_1fr]">
-        <div>
-          <p className="text-sm font-bold">{t('cal_4weeks')}</p>
-          <p className="mt-4 text-6xl font-black">{total}</p>
-          <p className="mt-2 text-sm text-slate-600">{t('cal_total')}</p>
-        </div>
-        <div>
-          <div className="grid grid-cols-7 text-center text-sm font-bold">
-            {t('days').map((d) => <span key={d}>{d}</span>)}
-          </div>
-          <div className="mt-3 grid grid-cols-7 gap-y-3 text-center">
-            {cells.map((cell) => (
-              <div
-                key={cell.iso}
-                onMouseEnter={(event) => setTip({ x: event.clientX, y: event.clientY, text: `${formatDate(cell.date, settings)} · ${cell.data?.total || 0} ${t('cal_activity')}${cell.activities.length ? ` · ${cell.activities.map((item) => item.activityName).join(', ')}` : ''}` })}
-                onMouseMove={(event) => setTip((old) => old ? { ...old, x: event.clientX, y: event.clientY } : old)}
-                onMouseLeave={() => setTip(null)}
-                onClick={() => setTip({ x: window.innerWidth / 2, y: 180, text: `${formatDate(cell.date, settings)} · ${cell.data?.total || 0} ${t('cal_activity')}${cell.activities.length ? ` · ${cell.activities.map((item) => item.activityName).join(', ')}` : ''}` })}
-                className="grid cursor-pointer place-items-center"
-              >
-                {cell.data ? <Dumbbell size={15} style={cell.activities.length === 1 ? { color: cell.activities[0].color.dot } : undefined} className={cell.activities.length === 1 ? '' : 'text-teal-950'} /> : <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="col-span-2 space-y-3 md:col-span-1">
-          {bars.length === 0 && <p className="text-sm text-slate-600">{t('cal_no_data')}</p>}
-          {legend.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-x-3 gap-y-1">
-              {legend.map((item) => (
-                <span key={item.name} className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                  <span className="h-2.5 w-2.5 rounded-full ring-1" style={{ backgroundColor: item.color.dot, borderColor: item.color.ring }} />
-                  {item.name}
-                </span>
-              ))}
-            </div>
-          )}
-          {bars.map((row) => {
-            const color = colorFor(row.routine_name || row.group_name || freeSessionName);
-            return (
-              <div key={row.id} className="flex items-center gap-2">
-                <span className="h-3 w-3 rounded-full ring-1" style={{ backgroundColor: color.dot, borderColor: color.ring }} />
-                <div
-                  className="h-5 ring-1"
-                  title={row.routine_name || row.group_name || freeSessionName}
-                  style={{
-                    width: `${Math.min(220, 60 + row.duration_minutes * 2)}px`,
-                    backgroundColor: color.fill,
-                    borderColor: color.ring
-                  }}
-                />
-                <span className="text-sm font-bold">{row.duration_minutes} {t('min')}</span>
-                {row.isSuperset && <span className="rounded-full bg-orange-100 px-1.5 py-0.5 text-[10px] font-black text-orange-700">⚡ Superset</span>}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-      {tip && <div className="calendar-tip" style={{ left: tip.x + 10, top: tip.y + 10 }}>{tip.text}</div>}
-    </div>
-  );
-}
-
-function MuscleHeatmap({ workedMuscles = new Map(), gender = 'male', settings }) {
-  const t = useLang();
-  const muscleNames = getMuscleNames(settings);
-  const model = gender === 'female' ? 'female' : 'male';
-  const bodySlug = (id) => ({
-    'upper-chest': 'chest',
-    'lower-chest': 'chest',
-    serratus: 'obliques',
-    'upper-abs': 'abs',
-    'lower-abs': 'abs',
-    'front-deltoid': 'deltoids',
-    'rear-deltoid': 'deltoids',
-    'upper-trapezius': 'trapezius',
-    'lower-trapezius': 'trapezius',
-    rhomboids: 'upper-back',
-    lats: 'upper-back',
-    latissimus: 'upper-back',
-    'rotator-cuff': 'upper-back',
-    'hip-flexors': 'abs',
-    'inner-quad': 'quadriceps',
-    'outer-quad': 'quadriceps',
-    forearms: 'forearm',
-    hamstrings: 'hamstring',
-    glutes: 'gluteal'
-  }[id] || id);
-  const bodyMuscles = new Map();
-  workedMuscles.forEach((value, key) => {
-    const slug = bodySlug(key);
-    bodyMuscles.set(slug, Math.max(bodyMuscles.get(slug) || 0, Number(value || 0)));
-  });
-  const activeMuscles = [...bodyMuscles.entries()]
-    .filter(([, value]) => value > 0)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6);
-  const fill = (id) => {
-    const v = bodyMuscles.get(id) || 0;
-    if (id === 'hair') return '#2f3341';
-    if (v === 0) return '#cfd4dc';
-    if (v < 0.22) return '#ffe45c';
-    if (v < 0.45) return '#ffb21f';
-    if (v < 0.68) return '#ff7a1a';
-    if (v < 0.86) return '#ff453a';
-    return '#ff2d55';
-  };
-  const renderPaths = (part, side) => {
-    const paths = part.path || {};
-    const common = paths.common || [];
-    const left = side === 'right' ? [] : (paths.left || []);
-    const right = side === 'left' ? [] : (paths.right || []);
-    return [...common, ...left, ...right];
-  };
-  const renderSide = (key, label) => (
-    <div className="muscle-map-side">
-      <p>{label}</p>
-      <svg viewBox={BODY_HIGHLIGHTER_PATHS[key].viewBox} role="img" aria-label={label}>
-        {BODY_HIGHLIGHTER_PATHS[key].parts.map((part) => (
-          <g key={`${key}-${part.slug}`} className={bodyMuscles.get(part.slug) ? 'muscle-active' : ''}>
-            {renderPaths(part).map((pathData, index) => (
-              <path
-                key={`${part.slug}-${index}`}
-                d={pathData}
-                fill={fill(part.slug)}
-                stroke="#f8fafc"
-                strokeWidth="1.6"
-                vectorEffect="non-scaling-stroke"
-              >
-                <title>{muscleNames[part.slug] || part.slug}</title>
-              </path>
-            ))}
-          </g>
-        ))}
-      </svg>
-    </div>
-  );
-
-  return (
-    <div className="muscle-map-wrap">
-      <div className="muscle-map-stage">
-        {renderSide(`${model}Front`, t('heatmap_front'))}
-        {renderSide(`${model}Back`, t('heatmap_back'))}
-      </div>
-      {!!activeMuscles.length && (
-        <div className="muscle-map-tags">
-          {activeMuscles.map(([muscle, value]) => (
-            <span key={muscle}>
-              {muscleNames[muscle] || muscle} <b>{Math.round(value * 100)}%</b>
-            </span>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function WeeklyStatsCard({ stats, settings, suggestion, history = [], routines = [], rules = [], userId }) {
-  const t = useLang();
-  const [openActivity, setOpenActivity] = useState(null);
-  const [weekOffset, setWeekOffset] = useState(0);
-  const [selectedDay, setSelectedDay] = useState(null);
-  const [sessionDetails, setSessionDetails] = useState({});
-  const [viewSummary, setViewSummary] = useState(null);
-
-  useEffect(() => {
-    if (selectedDay) { document.body.style.overflow = 'hidden'; }
-    else { document.body.style.overflow = ''; }
-    return () => { document.body.style.overflow = ''; };
-  }, [selectedDay]);
-
-  const safeStats = stats || {};
-  const start = safeStats.weekStartIso ? parseServerDate(safeStats.weekStartIso) : null;
-  const end = safeStats.weekEndIso ? parseServerDate(safeStats.weekEndIso) : null;
-  const endLabel = end ? new Date(end.getFullYear(), end.getMonth(), end.getDate() - 1) : null;
-  const statsRangeLabel = start && endLabel ? `${formatDate(start, settings)} - ${formatDate(endLabel, settings)}` : '';
-  const byDay = Array.isArray(safeStats.byDay) ? safeStats.byDay : [];
-  const byActivity = Array.isArray(safeStats.byActivity) ? safeStats.byActivity : [];
-  const activities = Array.isArray(safeStats.activities) ? safeStats.activities : [];
-  const todayIso = localIsoDate(new Date());
-  const statTiles = [
-    [t('weekly_stat_sessions'), safeStats.totalSessions || 0],
-    [t('weekly_stat_exercises'), safeStats.totalExercises || 0],
-    [t('weekly_stat_sets'), safeStats.totalSets || 0],
-    [t('weekly_stat_minutes'), safeStats.totalMinutes || 0]
-  ];
-
-  // Schedule grid logic (copied from CurrentWeekPlan)
-  const today = new Date();
-  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  const historyByDay = new Map();
-  for (const row of history) {
-    const key = localIsoDate(parseServerDate(row.completed_at));
-    if (!historyByDay.has(key)) historyByDay.set(key, []);
-    historyByDay.get(key).push(row);
-  }
-  const doneDays = new Set(historyByDay.keys());
-  const routineById = new Map(routines.map((routine) => [routine.id, routine]));
-  const fixedByDay = new Map(rules.filter((rule) => rule.mode === 'FIXED').map((rule) => [rule.day_of_week, routineById.get(rule.routine_id)]));
-  const dayCount = 7;
-  const centerOffset = -3;
-  const scheduleItems = Array.from({ length: dayCount }, (_, itemIndex) => {
-    const date = new Date(startOfToday);
-    date.setDate(startOfToday.getDate() + centerOffset + itemIndex + weekOffset);
-    const weekdayIndex = date.getDay() === 0 ? 6 : date.getDay() - 1;
-    const key = localIsoDate(date);
-    const dayHistory = historyByDay.get(key) || [];
-    const done = doneDays.has(key);
-    const mainDone = dayHistory[0];
-    const fixedRoutine = fixedByDay.get(weekdayIndex);
-    const routine = suggestion?.mode === 'FIXED' ? fixedRoutine : null;
-    return {
-      key,
-      label: t('days')[weekdayIndex],
-      date,
-      isToday: date.toDateString() === today.toDateString(),
-      isPast: date < startOfToday,
-      done,
-      mainDone,
-      dayHistory,
-      routine,
-      title: done ? (mainDone?.routine_name || mainDone?.group_name || t('session_free')) : routine?.name || t('no_session'),
-      imageUrl: done ? (mainDone?.gifUrl || mainDone?.imageUrl) : exerciseAutoMediaUrl(routine?.exercises?.[0]),
-      exercise: done ? null : (routine?.exercises?.[0] || null),
-      content: done
-        ? `${t('sets_min', mainDone?.sets || 0, mainDone?.duration_minutes || 0)}${dayHistory.length > 1 ? ` · ${t('more_sessions', dayHistory.length - 1)}` : ''}`
-        : routine ? `${routine.groups?.length || 0} Group · ${routine.exercises?.length || 0} ${t('bài')}` : t('go_schedule')
-    };
-  });
-  const firstDate = scheduleItems[0]?.date;
-  const lastDate = scheduleItems[scheduleItems.length - 1]?.date;
-  const rangeLabel = firstDate && lastDate
-    ? `${firstDate.getDate()}/${firstDate.getMonth() + 1} – ${lastDate.getDate()}/${lastDate.getMonth() + 1}`
-    : '';
-
-  return (
-    <div className="weekly-stats-panel">
-      <div className="weekly-stats-header">
-        <div>
-          <p className="weekly-stats-eyebrow">{t('weekly_stats_range')}</p>
-          <h2>{t('weekly_stats_title')}</h2>
-          {statsRangeLabel && <p>{statsRangeLabel}</p>}
-        </div>
-        <div className="weekly-stats-volume">
-          <span>{formatVolume(safeStats.totalVolume) || '—'}</span>
-          <small>{t('weekly_stat_volume')}</small>
-        </div>
-      </div>
-
-      <div className="weekly-stats-grid">
-        {statTiles.map(([label, value]) => (
-          <div key={label} className="weekly-stat-tile">
-            <strong>{value}</strong>
-            <span>{label}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="section-title mb-0">{t('schedule_record')}</h2>
-        <div className="flex items-center gap-2">
-          {weekOffset !== 0 && (
-            <button
-              className="ghost-btn px-2 py-1 text-xs"
-              onClick={() => setWeekOffset(0)}
-              title={t('nav_back_today')}
-            >↩</button>
-          )}
-          <button
-            className="tiny-btn"
-            onClick={() => setWeekOffset((v) => v - 3)}
-            title={t('nav_prev_week')}
-          >‹‹</button>
-          <span className="text-xs text-slate-500 font-semibold">{rangeLabel}</span>
-          <button
-            className="tiny-btn"
-            onClick={() => setWeekOffset((v) => v + 3)}
-            title={t('nav_next_week')}
-          >››</button>
-        </div>
-      </div>
-      {/* Day detail popup */}
-      {selectedDay && (
-        <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" style={{ paddingBottom: 'calc(1rem + 4.5rem + env(safe-area-inset-bottom))' }} onClick={() => setSelectedDay(null)}>
-          <div
-            className="w-full max-w-lg rounded-2xl bg-white shadow-2xl overflow-hidden flex flex-col"
-            style={{ maxHeight: 'calc(85vh - 4.5rem)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="sticky top-0 bg-white pt-4 pb-2 px-5 rounded-t-2xl">
-              <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-200" />
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide">{selectedDay.label} {selectedDay.date?.getDate()}/{selectedDay.date && selectedDay.date.getMonth() + 1}</p>
-                  <h3 className="text-xl font-black text-slate-900">{t('schedule_record')}</h3>
-                </div>
-                <button className="grid h-8 w-8 place-items-center rounded-full bg-slate-100 text-slate-600" onClick={() => setSelectedDay(null)}><X size={16} /></button>
-              </div>
-            </div>
-            <div className="overflow-y-auto px-5 space-y-4 pb-5">
-              {selectedDay.dayHistory.map((row) => {
-                const detail = sessionDetails[row.id];
-                const sessionName = row.routine_name || row.group_name || t('session_free');
-                return (
-                  <div key={row.id} className="rounded-xl border border-slate-100 bg-slate-50 overflow-hidden">
-                    <div className="flex items-center gap-3 bg-white px-4 py-3 border-b border-slate-100">
-                      <div className="min-w-0 flex-1">
-                        <p className="font-black text-slate-900">{sessionName}</p>
-                        <p className="text-xs text-slate-500">{row.sets || 0} {t('set')} · {row.duration_minutes || 0} {t('min')}</p>
-                      </div>
-                      <button
-                        className="icon-btn shrink-0"
-                        disabled={!detail}
-                        onClick={() => setViewSummary({ detail, sessionName })}
-                        title={t('summary_title')}
-                      >
-                        <Eye size={16} />
-                      </button>
-                    </div>
-                    {detail ? (
-                      <div className="p-3 space-y-3">
-                        {Object.entries(
-                          (detail.exercises || []).reduce((acc, ex) => {
-                            const g = ex.groupName || ex.target || '—';
-                            if (!acc[g]) acc[g] = [];
-                            acc[g].push(ex);
-                            return acc;
-                          }, {})
-                        ).map(([groupName, exercises]) => (
-                          <div key={groupName}>
-                            <p className="text-[11px] font-black uppercase tracking-wider text-slate-400 mb-1.5">{groupName}</p>
-                            <div className="space-y-2">
-                              {exercises.map((ex) => {
-                                const exSets = ex.sets || [];
-                                const prevSets = ex.previous || [];
-                                const exVol = exSets.reduce((s, st) => s + Number(st.weightKg||0)*Number(st.reps||0), 0);
-                                const prevVol = prevSets.reduce((s, st) => s + Number(st.weightKg||0)*Number(st.reps||0), 0);
-                                const volDiff = prevVol > 0 ? Math.round(((exVol - prevVol)/prevVol)*100) : null;
-                                return (
-                                  <div key={ex.id} className="rounded-xl bg-white border border-slate-100 overflow-hidden">
-                                    <div className="flex items-center gap-2 px-3 py-2.5 bg-slate-50">
-                                      <GifThumb exercise={ex} className="h-12 w-12" rounded="rounded-lg" bg="bg-white" autoplay={true} />
-                                      <div className="min-w-0 flex-1">
-                                        <p className="text-sm font-bold text-slate-800 leading-tight">{ex.name}</p>
-                                        <p className="text-xs text-slate-400">{ex.target}{ex.equipment ? ` · ${ex.equipment}` : ''}</p>
-                                      </div>
-                                      <div className="text-right shrink-0">
-                                        {ex.maxWeight > 0 && <p className="text-xs font-black text-slate-600">max {ex.maxWeight}kg</p>}
-                                        {volDiff !== null && (
-                                          <p className={`text-[10px] font-black ${volDiff >= 0 ? 'text-emerald-600' : 'text-red-500'}`}>
-                                            {volDiff >= 0 ? '↑' : '↓'}{Math.abs(volDiff)}%
-                                          </p>
-                                        )}
-                                      </div>
-                                    </div>
-                                    <div className="px-3 py-2 space-y-1">
-                                      {exSets.length > 0 && (
-                                        <div className="flex flex-wrap gap-1.5">
-                                          {exSets.map((s, si) => (
-                                            <span key={s.id || si} className="rounded-md bg-emerald-50 border border-emerald-200 px-2 py-1 text-xs font-bold text-emerald-800">
-                                              {si + 1}. {Number(s.weightKg||0) > 0 ? `${s.weightKg}kg` : 'BW'} × {s.reps}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      )}
-                                      {prevSets.length > 0 && (
-                                        <div>
-                                          <p className="text-[10px] text-slate-400 mb-1">{t('detail_prev')}</p>
-                                          <div className="flex flex-wrap gap-1.5">
-                                            {prevSets.map((s, si) => (
-                                              <span key={s.id || si} className="rounded-md bg-slate-100 px-2 py-1 text-xs text-slate-500">
-                                                {si + 1}. {Number(s.weightKg||0) > 0 ? `${s.weightKg}kg` : 'BW'} × {s.reps}
-                                              </span>
-                                            ))}
-                                          </div>
-                                        </div>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="p-4 text-center text-sm text-slate-400">{t('loading')}</div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      )}
-      {viewSummary && <SummaryModal summary={viewSummary} settings={settings} onClose={() => setViewSummary(null)} />}
-
-      <div className="week-plan-grid">
-        {scheduleItems.map((item) => {
-          const hasRoutine = Boolean(item.routine);
-          const isFuture = !item.isPast && !item.isToday;
-          let badge = null;
-          if (item.done) {
-            badge = (
-              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black"
-                style={{background:'#16a34a',color:'#fff'}}>
-                ✓ {t('today_done')}
-              </span>
-            );
-          } else if (hasRoutine && item.isPast) {
-            badge = (
-              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black"
-                style={{background:'#f05a28',color:'#fff'}}>
-                ✗ {t('not_trained')}
-              </span>
-            );
-          } else if (hasRoutine && (item.isToday || isFuture)) {
-            badge = (
-              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black"
-                style={{background:'#2563eb',color:'#fff'}}>
-                ◉ {t('schedule_fixed')}
-              </span>
-            );
-          } else if (!hasRoutine && !item.done) {
-            badge = (
-              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-black"
-                style={{background:'rgba(0,0,0,0.12)',color:'inherit',opacity:0.7}}>
-                – {t('no_session')}
-              </span>
-            );
-          }
-          const clickable = item.done && item.dayHistory.length > 0;
-          return (
-            <div
-              key={item.key}
-              className={`week-day-card ${item.isToday ? 'today' : ''} ${item.isPast && !item.done ? 'past' : ''} ${item.done ? 'done' : ''} ${clickable ? 'cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all' : ''}`}
-              onClick={async () => {
-                if (!clickable) return;
-                setSelectedDay(item);
-                const missing = item.dayHistory.filter((row) => !sessionDetails[row.id]);
-                const results = await Promise.all(missing.map((row) =>
-                  api(`/api/sessions/${row.id}/detail?userId=${userId}`).catch(() => null)
-                ));
-                const next = { ...sessionDetails };
-                missing.forEach((row, i) => { if (results[i]) next[row.id] = results[i]; });
-                setSessionDetails(next);
-              }}
-            >
-              <div className="week-day-date">
-                <p>{item.label}</p>
-                <strong>{item.date.getDate()}</strong>
-              </div>
-              {(item.imageUrl || item.exercise) ? (
-                <GifThumb
-                  exercise={item.exercise || { gifUrl: item.imageUrl, imageUrl: item.imageUrl }}
-                  className="week-day-image"
-                  rounded="rounded-lg"
-                  bg="bg-white"
-                  autoplay={true}
-                />
-              ) : (
-                <div className="week-day-image empty"><Dumbbell size={22} /></div>
-              )}
-              <div className="week-day-content">
-                <h3>{item.title}</h3>
-                <p>{item.content}</p>
-                <div className="mt-1 md:flex md:justify-center">{badge}</div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      <div className="weekly-activity-list">
-        {byActivity.length === 0 ? (
-          <p className="weekly-empty">{t('weekly_stats_empty')}</p>
-        ) : byActivity.map((item) => (
-          <div key={item.name}>
-            <div
-              className="weekly-activity-row cursor-pointer hover:bg-slate-50 rounded-lg transition-colors"
-              onClick={() => setOpenActivity(openActivity === item.name ? null : item.name)}
-            >
-              {item.imageUrl ? <img src={item.imageUrl} /> : <span><Dumbbell size={18} /></span>}
-              <div className="flex-1 min-w-0">
-                <strong>{item.name}</strong>
-                <p>{item.sessions} {t('weekly_stat_sessions')} · {item.exercises} {t('bài')} · {item.sets} {t('set')} · {item.minutes} {t('min')}{item.volume > 0 ? ` · ${formatVolume(item.volume)}` : ''}</p>
-              </div>
-              <ChevronRight size={16} className={`shrink-0 text-slate-400 transition-transform ${openActivity === item.name ? 'rotate-90' : ''}`} />
-            </div>
-            {openActivity === item.name && item.exercises_detail?.length > 0 && (
-              <div className="ml-12 mt-1 mb-2 space-y-1">
-                {item.exercises_detail.map((ex) => (
-                  <div key={ex.id} className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2">
-                    <GifThumb exercise={ex} className="h-8 w-8" bg="bg-white" />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-slate-800 leading-tight truncate">{ex.name}</p>
-                      <p className="text-[10px] text-slate-500">
-                        {ex.totalSets} {t('set')} · {ex.totalReps} reps{ex.maxWeight > 0 ? ` · max ${ex.maxWeight}kg` : ''}
-                      </p>
-                    </div>
-                    {ex.volumeKg > 0 && <span className="shrink-0 text-xs font-black text-slate-600">{formatVolume(ex.volumeKg)}</span>}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-
-      {activities.length > 0 && (
-        <div className="weekly-thumb-row">
-          {activities.slice(0, 8).map((item) => (
-            item.imageUrl
-              ? <img key={item.id} src={item.imageUrl} title={item.routine_name || item.group_name || t('history_free_session')} />
-              : <span key={item.id}><Dumbbell size={16} /></span>
-          ))}
-        </div>
-      )}
-
-      {/* Muscle heatmap — always shown, even with zero sets logged this week yet (e.g. right
-          after finishing a session that's still mid-sync), rather than disappearing outright;
-          MuscleHeatmap already renders a neutral/unlit body for an empty map. */}
-      {(() => {
-        const muscleVol = new Map();
-        for (const item of byActivity) {
-          const sets = Number(item.sets || 0);
-          addMuscleScore(muscleVol, item.target || item.name, sets);
-          addMuscleScore(muscleVol, item.muscleGroup, sets * 0.6);
-        }
-        for (const item of byActivity) {
-          if (!item.exercises_detail) continue;
-          for (const ex of item.exercises_detail) {
-            const sets = Number(ex.totalSets || 0);
-            addMuscleScore(muscleVol, ex.target, sets);
-            addMuscleScore(muscleVol, ex.muscleGroup, sets * 0.6);
-            addMuscleScore(muscleVol, ex.secondaryMuscles, sets * 0.35);
-          }
-        }
-        const maxVol = Math.max(...muscleVol.values(), 1);
-        const normalized = new Map([...muscleVol.entries()].map(([k, v]) => [k, v / maxVol]));
-        return (
-          <div className="mt-4 border-t border-slate-100 pt-4">
-            <p className="mb-3 text-xs font-bold uppercase tracking-wide text-slate-400">{t('weekly_muscle_activity')}</p>
-            <MuscleHeatmap workedMuscles={normalized} gender={settings?.gender} settings={settings} />
-            <div className="mt-3 flex items-center justify-center gap-2 text-[10px] font-bold text-slate-500">
-              <span>{t('heatmap_low')}</span>
-              <span className="h-2.5 w-5 rounded-full bg-[#cfd4dc]" />
-              <span className="h-2.5 w-5 rounded-full bg-[#ffe45c]" />
-              <span className="h-2.5 w-5 rounded-full bg-[#ffb21f]" />
-              <span className="h-2.5 w-5 rounded-full bg-[#ff7a1a]" />
-              <span className="h-2.5 w-5 rounded-full bg-[#ff2d55]" />
-              <span>{t('heatmap_high')}</span>
-            </div>
-          </div>
-        );
-      })()}
-    </div>
-  );
-}
 
 // Chi tiết buổi tập đã xong gần như không đổi: giữ bản riêng (không bị xóa cùng cache workout) để xem offline
 const HISTORY_DETAIL_KEY = (userId, sessionId) => `gymHistoryDetail:${userId}:${sessionId}`;
@@ -5503,150 +4312,6 @@ async function fetchHistoryDetail(userId, sessionId) {
   }
 }
 
-function HistoryList({ userId, history, onDeleted, settings }) {
-  const t = useLang();
-  const dialog = useAppDialog();
-  const [openSessionId, setOpenSessionId] = useState(null);
-  const [detail, setDetail] = useState(null);
-  const [filterName, setFilterName] = useState('');
-  const [loadedHistory, setLoadedHistory] = useState(history.slice(0, 20));
-  const [hasMore, setHasMore] = useState(history.length >= 20);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [viewSummary, setViewSummary] = useState(null);
-  const [loadingSummaryId, setLoadingSummaryId] = useState(null);
-
-  const openSummary = async (row, sessionName) => {
-    if (loadingSummaryId) return;
-    setLoadingSummaryId(row.id);
-    try {
-      const data = await fetchHistoryDetail(userId, row.id);
-      setViewSummary({ detail: data, sessionName });
-    } catch {
-      // Chi tiết buổi tập chưa có trong cache khi offline: báo rõ thay vì im lặng
-      dialog.alert?.(t('offline_detail_unavailable'));
-    } finally {
-      setLoadingSummaryId(null);
-    }
-  };
-
-  // Unique routine/group names for filter
-  const filterOptions = useMemo(() => {
-    const names = new Set(history.map((r) => r.routine_name || r.group_name || '').filter(Boolean));
-    return [...names].sort();
-  }, [history]);
-
-  useEffect(() => {
-    setLoadedHistory(history.slice(0, 20));
-    setHasMore(history.length >= 20);
-  }, [history]);
-  // Tải sẵn chi tiết các buổi gần nhất khi đang online để xem được lúc mất mạng
-  useEffect(() => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return undefined;
-    let cancelled = false;
-    (async () => {
-      for (const row of history.slice(0, 8)) {
-        if (cancelled) return;
-        if (typeof row.id !== 'number' || dataStore.getItem(HISTORY_DETAIL_KEY(userId, row.id))) continue;
-        try { await fetchHistoryDetail(userId, row.id); } catch { return; }
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [history, userId]);
-
-  const filteredHistory = filterName
-    ? loadedHistory.filter((r) => (r.routine_name || r.group_name || '') === filterName)
-    : loadedHistory;
-  const removeSession = async (sessionId) => {
-    if (!(await dialog.confirm(t('history_confirm_delete')))) return;
-    await api(`/api/sessions/${sessionId}`, { method: 'DELETE', body: JSON.stringify({ userId }) });
-    if (openSessionId === sessionId) {
-      setOpenSessionId(null);
-      setDetail(null);
-    }
-    setLoadedHistory((current) => current.filter((row) => row.id !== sessionId));
-    onDeleted(sessionId);
-  };
-  const loadMore = async () => {
-    setLoadingMore(true);
-    try {
-      const payload = await api(`/api/history?userId=${userId}&offset=${loadedHistory.length}&limit=20`);
-      setLoadedHistory((current) => {
-        const seen = new Set(current.map((row) => row.id));
-        return [...current, ...(payload.rows || []).filter((row) => !seen.has(row.id))];
-      });
-      setHasMore(Boolean(payload.hasMore));
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-  const toggleDetail = async (sessionId) => {
-    if (openSessionId === sessionId) {
-      setOpenSessionId(null);
-      setDetail(null);
-      return;
-    }
-    setOpenSessionId(sessionId);
-    setDetail(null);
-    try {
-      setDetail(await fetchHistoryDetail(userId, sessionId));
-    } catch {
-      setOpenSessionId(null);
-      dialog.alert?.(t('offline_detail_unavailable'));
-    }
-  };
-  return (
-    <div>
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="section-title mb-0">{t('history_title')}</h2>
-        {filterOptions.length > 0 && (
-          <select
-            className="input py-1 text-xs max-w-[180px]"
-            value={filterName}
-            onChange={(e) => setFilterName(e.target.value)}
-          >
-            <option value="">All</option>
-            {filterOptions.map((name) => <option key={name} value={name}>{name}</option>)}
-          </select>
-        )}
-      </div>
-      <div className="space-y-2">
-        {filteredHistory.map((row) => {
-          const activityName = row.routine_name || row.group_name || t('history_free_session');
-          const color = stableColorForName(activityName);
-          return (
-            <div key={row.id} className="panel">
-              <div className="flex items-center justify-between gap-3">
-                <button className="min-w-0 flex-1 text-left" onClick={() => toggleDetail(row.id)}>
-                  <p className="font-bold">
-                    {activityName}
-                    {row.isSuperset && <span className="ml-1.5 rounded-full bg-orange-100 px-1.5 py-0.5 text-[10px] font-black text-orange-700 align-middle">⚡ Superset</span>}
-                  </p>
-                  <p className="text-sm text-teal-900">
-                    {formatDateTime(row.completed_at, settings)} · {row.exercises || 0} {t('bài')} · {row.sets} {t('set')} · {row.duration_minutes} {t('min')}
-                  </p>
-                </button>
-                <div className="flex items-center gap-2">
-                  <Dumbbell style={{ color: color.dot }} />
-                  <button className="icon-btn" disabled={loadingSummaryId === row.id} onClick={() => openSummary(row, activityName)} title={t('summary_title')}>
-                    <Eye size={16} />
-                  </button>
-                  <button className="small-danger" onClick={() => removeSession(row.id)}><Trash2 size={16} /> {t('history_delete')}</button>
-                </div>
-              </div>
-              {openSessionId === row.id && <SessionDetail detail={detail} settings={settings} />}
-            </div>
-          );
-        })}
-        {hasMore && (
-          <button className="ghost-btn w-full" disabled={loadingMore} onClick={loadMore}>
-            {loadingMore ? t('history_loading') : t('history_load_more')}
-          </button>
-        )}
-      </div>
-      {viewSummary && <SummaryModal summary={viewSummary} settings={settings} onClose={() => setViewSummary(null)} />}
-    </div>
-  );
-}
 
 function fileToDataUrl(file) {
   if (!file) return Promise.resolve(null);
@@ -5671,29 +4336,13 @@ function exerciseAutoMediaUrl(exercise) {
   return exercise?.gifUrl || exercise?.imageUrl || '';
 }
 
-// GifThumb — thumbnail play GIF. autoplay=true luôn chạy GIF
-function GifThumb({ exercise, className = 'h-12 w-12', rounded = 'rounded', bg = 'bg-white', autoplay = false }) {
-  const [playing, setPlaying] = useState(autoplay);
-  const gifUrl = exercise?.gifUrl;
-  const staticSrc = exerciseMediaUrl(exercise);
-  const animSrc = gifUrl || staticSrc;
-  const hasGif = Boolean(gifUrl) && exercise?.displayMedia !== 'image';
-  const icon = exercise?.customIcon || '🏋️';
-
-  if (!staticSrc && !animSrc) {
-    return <span className={`grid ${className} shrink-0 place-items-center ${rounded} ${bg} text-2xl`}>{icon}</span>;
-  }
-  const src = (autoplay || playing) && hasGif ? animSrc : staticSrc;
+// Ảnh nhỏ: autoplay = tự chạy khi đứng yên trong màn hình; còn lại chạm để chạy
+function GifThumb({ exercise, className = 'h-12 w-12', autoplay = false }) {
+  const [playing, setPlaying] = useState(false);
   return (
-    <img
-      src={src}
-      alt={exercise?.name || ''}
-      className={`${className} shrink-0 ${rounded} ${bg} object-contain`}
-      onMouseEnter={() => !autoplay && hasGif && setPlaying(true)}
-      onMouseLeave={() => !autoplay && setPlaying(false)}
-      onClick={() => !autoplay && hasGif && setPlaying((v) => !v)}
-      style={{ cursor: !autoplay && hasGif ? 'pointer' : 'default' }}
-    />
+    <span className="contents" onClick={() => !autoplay && setPlaying((v) => !v)}>
+      <ExerciseImage exercise={exercise} animate={autoplay} forcePlay={playing} className={className} />
+    </span>
   );
 }
 
@@ -5877,86 +4526,8 @@ function exerciseResultText(exercise, t) {
   }
   return parts.join(' · ');
 }
-const PROGRESS_STYLE = {
-  improved: { arrow: '▲', className: 'text-emerald-700' },
-  same: { arrow: '●', className: 'text-slate-500' },
-  declined: { arrow: '▼', className: 'text-amber-700' },
-  first: { arrow: '★', className: 'text-sky-700' }
-};
 // Kết luận do server tính (shared/progress.js): với bài trợ lực, giảm kg là tiến bộ
-function ExerciseProgressLine({ exercise }) {
-  const t = useLang();
-  const status = PROGRESS_STYLE[exercise.progress] ? exercise.progress : 'same';
-  const style = PROGRESS_STYLE[status];
-  const signed = (value) => `${value > 0 ? '+' : ''}${formatOneDecimal(value)}`;
-  const weightDiff = Number(exercise.maxWeight || 0) - Number(exercise.previousMaxWeight || 0);
-  const volumeDiff = Number(exercise.volume || 0) - Number(exercise.previousVolume || 0);
-  const parts = [];
-  if (status !== 'first' && usesLoad(exercise)) {
-    if (Math.abs(weightDiff) >= 0.05) parts.push(`${signed(weightDiff)} kg`);
-    if (!exercise.assisted && Math.abs(volumeDiff) >= 0.05) parts.push(`vol ${signed(volumeDiff)}`);
-  }
-  return (
-    <p className={`text-xs font-bold ${style.className}`}>
-      {style.arrow} {t(`progress_${status}`)}{parts.length ? ` (${parts.join(' · ')})` : ''}{exercise.isPr ? ' · 🏆 PR' : ''}
-    </p>
-  );
-}
 
-function SessionDetail({ detail, settings }) {
-  const t = useLang();
-  if (!detail) return <div className="mt-3 rounded-md bg-slate-50 p-3 text-sm text-slate-600">{t('detail_loading')}</div>;
-  const comparable = detail.summary.comparableCount ?? detail.summary.exerciseCount ?? 0;
-  const statusText = detail.summary.effectiveness >= 60
-    ? t('detail_effective')
-    : detail.summary.effectiveness >= 30
-      ? t('detail_progress')
-      : t('detail_maintain');
-  return (
-    <div className="mt-3 space-y-3 rounded-lg border border-stone-200 bg-white p-3">
-      <div className="rounded-md bg-slate-50 p-2 text-sm text-slate-700">
-        <strong>{t('detail_time')}:</strong> {formatTime(detail.session.started_at, settings)} - {formatTime(detail.session.completed_at, settings)} · {detail.session.duration_minutes} {t('min')}
-      </div>
-      <div className="grid grid-cols-3 gap-2 text-center">
-        <div className="rounded-md bg-slate-50 p-2"><p className="text-xs text-slate-500">{t('detail_exercises')}</p><strong>{detail.summary.exerciseCount}</strong></div>
-        <div className="rounded-md bg-slate-50 p-2"><p className="text-xs text-slate-500">{t('detail_sets')}</p><strong>{detail.summary.totalSets}</strong></div>
-        <div className="rounded-md bg-slate-50 p-2"><p className="text-xs text-slate-500">{t('detail_volume')}</p><strong>{formatOneDecimal(detail.summary.totalVolume)}</strong></div>
-      </div>
-      <p className="rounded-md bg-orange-50 p-2 text-sm font-bold text-orange-900">{comparable > 0 ? `${statusText} · ${t('detail_improved', detail.summary.improvedCount || 0, comparable)}` : t('progress_first')}</p>
-      <div className="space-y-2">
-        {(detail?.exercises || []).map((exercise) => {
-          return (
-            <div key={exercise.id} className="rounded-md bg-slate-50 p-2">
-              <div className="flex gap-2">
-                <GifThumb exercise={exercise} />
-                <div className="min-w-0 flex-1">
-                  <p className="font-bold">{exercise.name}</p>
-                  <p className="text-xs text-slate-600">{exerciseResultText(exercise, t)}</p>
-                  <ExerciseProgressLine exercise={exercise} />
-                </div>
-              </div>
-              <div className="mt-2 grid grid-cols-3 gap-1 text-xs">
-                {exercise.sets.map((set) => <span key={set.id} className="rounded bg-white px-2 py-1">Set {set.setIndex}: {describePrimarySetByTemplate(set, exercise.logTemplate, settings)}</span>)}
-              </div>
-              <div className="mt-2 rounded-md border border-dashed border-slate-200 bg-white p-2">
-                <p className="mb-1 text-xs font-bold text-slate-500">
-                  {t('detail_prev')} {exercise.previousCompletedAt ? `(${formatDateTime(exercise.previousCompletedAt, settings)})` : ''}
-                </p>
-                {exercise.previous.length ? (
-                  <div className="grid grid-cols-3 gap-1 text-xs">
-                    {exercise.previous.map((set) => <span key={set.id} className="rounded bg-slate-50 px-2 py-1">Set {set.setIndex}: {describePrimarySetByTemplate(set, exercise.logTemplate, settings)}</span>)}
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-500">{t('detail_no_prev')}</p>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
 
 function ExerciseLibrary({ userId, settings }) {
   const t = useLang();
@@ -5971,23 +4542,25 @@ function ExerciseLibrary({ userId, settings }) {
   const [editingExercise, setEditingExercise] = useState(null);
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [visibleCount, setVisibleCount] = useState(60);
-  const [previewGifId, setPreviewGifId] = useState(null);
-  const [pinnedGifIds, setPinnedGifIds] = useState(() => new Set());
+  const [playingId, setPlayingId] = useState(null);
+  const moreRef = React.useRef(null);
+  useEffect(() => {
+    const node = moreRef.current;
+    if (!node || typeof IntersectionObserver !== 'function') return undefined;
+    const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) setVisibleCount((count) => count + 40); }, { rootMargin: '600px' });
+    observer.observe(node);
+    return () => observer.disconnect();
+  });
 
   const refreshLibrary = async () => {
     await syncPendingBeforeCatalogLoad(userId);
-    setVisibleCount(60);
-    setPreviewGifId(null);
-    setPinnedGifIds(new Set());
+    setVisibleCount(40);
+    setPlayingId(null);
     api(`/api/exercises?userId=${userId}&q=${encodeURIComponent(q)}&target=${encodeURIComponent(target)}`).then((items) => {
       setItems(items);
-      // Lazy warm media cho 60 bài đầu hiển thị → có sẵn cho offline
+      // Chỉ tải sẵn ảnh tĩnh của các bài đầu; ảnh động tải khi chạm
       if (navigator.onLine) {
-        const urls = [];
-        for (const ex of items.slice(0, 60)) {
-          if (ex.imageUrl) urls.push(ex.imageUrl);
-          if (ex.gifUrl) urls.push(ex.gifUrl);
-        }
+        const urls = items.slice(0, 40).map((ex) => ex.imageUrl).filter(Boolean);
         if (urls.length) cacheMediaUrls([...new Set(urls)]).catch(() => {});
       }
     });
@@ -6032,22 +4605,6 @@ function ExerciseLibrary({ userId, settings }) {
       return;
     }
     await addToGroup(value, exerciseId);
-  };
-  const playSmallGif = (exercise) => {
-    if (exercise.displayMedia === 'icon' || exercise.displayMedia === 'image') return;
-    if (exercise.gifUrl) {
-      const image = new Image();
-      image.src = exercise.gifUrl;
-    }
-    setPreviewGifId(exercise.id);
-  };
-  const pinSmallGif = (exercise) => {
-    playSmallGif(exercise);
-    setPinnedGifIds((current) => {
-      const next = new Set(current);
-      next.add(exercise.id);
-      return next;
-    });
   };
   const saveCustomExercise = async (payload) => {
     const method = payload.id ? 'PATCH' : 'POST';
@@ -6131,69 +4688,30 @@ function ExerciseLibrary({ userId, settings }) {
           <Chip active={!target} onClick={() => setTarget('')}>{t('lib_all')}</Chip>
           {meta.targets.slice(0, 18).map((value) => <Chip key={value} active={target === value} onClick={() => setTarget(value)}>{value}</Chip>)}
         </div>
-        <p className="library-play-hint">{t('lib_gif_hint')}</p>
+        <p className="library-play-hint">{t('u_tap_to_play')}</p>
       </div>
-      <div className="grid gap-3 md:grid-cols-2">
-        {visibleItems.map((exercise) => {
-          const isPlayingGif = previewGifId === exercise.id || pinnedGifIds.has(exercise.id);
-          return (
-          <article
-            key={exercise.id}
-            className="panel cursor-pointer" style={{background:'#fff'}}
-            onClick={() => setSelectedExercise(exercise)}
-            onMouseLeave={() => {
-              if (!pinnedGifIds.has(exercise.id)) setPreviewGifId((id) => id === exercise.id ? null : id);
-            }}
-          >
-            <div className="flex gap-3">
-              {exercise.imageUrl || exercise.gifUrl ? (
-                <div
-                  className="library-media-thumb"
-                  onPointerEnter={() => playSmallGif(exercise)}
-                  onPointerDown={(event) => {
-                    event.stopPropagation();
-                    playSmallGif(exercise);
-                  }}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    pinSmallGif(exercise);
-                  }}
-                >
-                  <img
-                    src={isPlayingGif && exercise.displayMedia !== 'image' ? exercise.gifUrl || exerciseMediaUrl(exercise) : exerciseMediaUrl(exercise)}
-                    alt={exercise.name}
-                    loading={isPlayingGif ? 'eager' : 'lazy'}
-                    onError={(e) => handleExerciseMediaError(e, exercise)}
-                  />
-                </div>
-              ) : (
-                <div className="grid h-24 w-24 place-items-center rounded-md bg-white text-4xl ring-1 ring-slate-200">{exercise.customIcon || '🏋️'}</div>
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="font-bold leading-tight">{exerciseDisplayName(exercise, settings)}</h3>
-                  {exercise.isCustom && <span className="rounded bg-orange-100 px-2 py-0.5 text-[11px] font-black text-orange-600">{t('lib_custom_badge')}</span>}
-                </div>
-                <p className="mt-1 text-sm text-slate-500">{exercise.target} · {exercise.equipment}</p>
-                <select onClick={(event) => event.stopPropagation()} onChange={(e) => handleAddToGroupSelect(e, exercise.id)} className="input mt-3 py-2 text-sm">
-                  <option value="">{t('lib_add_to_group_option')}</option>
-                  {groups.length > 0 && (
-                    <optgroup label={t('lib_add_to_group_option')}>
-                      {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
-                    </optgroup>
-                  )}
-                  <option disabled>──────────</option>
-                  <option value="__new_group__" style={{ fontWeight: 700, color: '#f05a28' }}>{t('lib_add_new_group_option')}</option>
-                </select>
-              </div>
-            </div>
+      <div className="ugrid">
+        {visibleItems.map((exercise) => (
+          <article key={exercise.id} className="lib-card">
+            <button type="button" className="utile w-full" aria-label={exercise.name} onClick={() => setPlayingId((id) => (id === exercise.id ? null : exercise.id))}>
+              <ExerciseImage exercise={exercise} forcePlay={playingId === exercise.id} />
+            </button>
+            <button type="button" className="lib-name" onClick={() => setSelectedExercise(exercise)}>
+              <strong>{exerciseDisplayName(exercise, settings)}</strong>
+              <small>{exercise.target} · {exercise.equipment}</small>
+              {exercise.isCustom && <em>{t('lib_custom_badge')}</em>}
+            </button>
+            <select aria-label={t('lib_add_to_group_option')} onChange={(e) => handleAddToGroupSelect(e, exercise.id)} className="input lib-add">
+              <option value="">{t('lib_add_to_group_option')}</option>
+              {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
+              <option value="__new_group__">{t('lib_add_new_group_option')}</option>
+            </select>
           </article>
-          );
-        })}
+        ))}
       </div>
       {visibleCount < items.length && (
-        <button className="ghost-btn w-full" onClick={() => setVisibleCount((count) => count + 60)}>
-          {t('lib_show_more', Math.min(60, items.length - visibleCount), visibleCount, items.length)}
+        <button ref={moreRef} className="ghost-btn w-full" onClick={() => setVisibleCount((count) => count + 40)}>
+          {t('lib_show_more', Math.min(40, items.length - visibleCount), visibleCount, items.length)}
         </button>
       )}
     </section>
@@ -6818,6 +5336,12 @@ function Builder({ userId, boot, onStart, onChanged }) {
                 </>
               )}
             </div>
+            {(group.exercises || []).length > 0 && (
+              <div className="plan-pics">
+                {group.exercises.slice(0, 4).map((exercise) => <ExerciseImage key={exercise.id} exercise={exercise} />)}
+                {group.exercises.length > 4 && <span className="plan-more">+{group.exercises.length - 4}</span>}
+              </div>
+            )}
             <details className="details-arrow mt-3">
               <summary className="flex cursor-pointer items-center justify-between gap-2 text-sm font-bold text-teal-950">
                 <span className="flex flex-wrap items-center gap-2">
@@ -6888,7 +5412,7 @@ function Builder({ userId, boot, onStart, onChanged }) {
               <span className="min-w-0 flex-1">{group.name} <small className="text-teal-950">({t('builder_exercises_count', (group.exercises || []).length)})</small></span>
               <div className="flex -space-x-2">
                 {(group.exercises || []).slice(0, 4).map((exercise) => (
-                  <GifThumb key={exercise.id} exercise={exercise} className="h-8 w-8" rounded="rounded-full" bg="border-2 border-white bg-white" />
+                  <GifThumb key={exercise.id} exercise={exercise} className="h-11 w-11" />
                 ))}
               </div>
             </label>
@@ -6910,7 +5434,7 @@ function Builder({ userId, boot, onStart, onChanged }) {
                 {(dragHandle) => (<>
                 <div className="flex items-center gap-3">
                   <div className="shrink-0 text-slate-400">{dragHandle}</div>
-                  <img src={exerciseAutoMediaUrl(routine.exercises[0])} className="h-11 w-11 shrink-0 rounded-full bg-slate-50 object-contain ring-2 ring-slate-100" />
+                  <ExerciseImage exercise={routine.exercises[0]} className="h-14 w-14" />
                   <div className="min-w-0 flex-1">
                     {editingRoutineId === routine.id ? (
                       <div className="flex items-center gap-2">
@@ -7130,230 +5654,13 @@ const ShareCardImage = React.forwardRef(function ShareCardImage({ detail, sessio
   );
 });
 
-async function captureShareCard(node) {
-  const { default: html2canvas } = await import('html2canvas');
-  const canvas = await html2canvas(node, {
-    backgroundColor: null,
-    scale: 2,
-    useCORS: true,
-    allowTaint: true,
-    logging: false
-  });
-  return canvas;
-}
 
-function downloadImageUrl(url, sessionName) {
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `gym-${String(sessionName || 'workout').replace(/[^\p{L}\p{N}]+/gu, '-')}-${new Date().toISOString().slice(0, 10)}.png`;
-  a.click();
-}
 
-function WorkoutSummary({ summary, settings, onClose, userId, checkDonate }) {
-  const t = useLang();
-  const { detail, sessionName } = summary;
-  const { summary: s, exercises, session } = detail;
-  const { volumeDisplay, volumeArrow, volumeColor, volumeDiffDisplay, gradeText, gradeGradient } = gradeFromDetail(detail, t);
-  const shareCardRef = React.useRef(null);
-  const [generatingImage, setGeneratingImage] = useState(false);
-  const [shareImageUrl, setShareImageUrl] = useState(null);
-  const [showDonate, setShowDonate] = useState(false);
 
-  useEffect(() => {
-    if (checkDonate && userId && shouldShowDonatePrompt(userId)) {
-      setShowDonate(true);
-      markDonatePromptShown(userId);
-    }
-  }, []);
 
-  const generateShareImage = async () => {
-    if (!shareCardRef.current) return null;
-    setGeneratingImage(true);
-    try {
-      const canvas = await captureShareCard(shareCardRef.current);
-      const url = canvas.toDataURL('image/png');
-      setShareImageUrl(url);
-      return { canvas, url };
-    } finally {
-      setGeneratingImage(false);
-    }
-  };
 
-  const handleDownload = async () => {
-    const result = shareImageUrl ? { url: shareImageUrl } : await generateShareImage();
-    if (!result) return;
-    downloadImageUrl(result.url, sessionName);
-  };
 
-  const handleShare = async () => {
-    const result = await generateShareImage();
-    if (!result) return;
-    if (navigator.share && navigator.canShare) {
-      try {
-        result.canvas.toBlob(async (blob) => {
-          const file = new File([blob], 'workout.png', { type: 'image/png' });
-          if (navigator.canShare({ files: [file] })) {
-            await navigator.share({ files: [file], title: sessionName });
-            return;
-          }
-          // Fallback: share text
-          await navigator.share({ title: sessionName, text: `💪 ${sessionName} — ${session?.duration_minutes} min · ${s?.totalSets} sets` });
-        });
-      } catch {}
-    } else {
-      // Desktop: download
-      handleDownload();
-    }
-  };
 
-  return (
-    <section className="space-y-4 pb-8">
-      {/* Share image preview */}
-      {shareImageUrl && (
-        <div className="rounded-2xl overflow-hidden shadow-soft">
-          <img src={shareImageUrl} alt="Share preview" className="w-full" />
-          <div className="flex gap-2 p-3 bg-white border border-stone-200 rounded-b-2xl">
-            <button className="primary flex-1 flex items-center justify-center gap-2" onClick={handleDownload}>
-              ⬇ {t('summary_download')}
-            </button>
-            <button className="ghost-btn" onClick={() => setShareImageUrl(null)}>✕</button>
-          </div>
-        </div>
-      )}
-
-      {/* Hidden share card — fixed size 400×520px, captured for PNG */}
-      <div style={{ position: 'fixed', left: '-9999px', top: 0, width: 400, pointerEvents: 'none' }}>
-        <ShareCardImage ref={shareCardRef} detail={detail} sessionName={sessionName} settings={settings} />
-      </div>
-
-      {/* Header gradient card — displayed in app */}
-      <div className="rounded-2xl p-6 text-white" style={{ background: gradeGradient }}>
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Trophy size={22} />
-            <span className="text-sm font-bold uppercase tracking-wide opacity-80">{t('summary_title')}</span>
-          </div>
-          <span className="text-xs font-bold opacity-80">{formatDate(session?.completed_at || session?.started_at, settings, { day: '2-digit', month: '2-digit', year: 'numeric' })}</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <h2 className="text-2xl font-black leading-tight">{sessionName}</h2>
-          {session?.used_superset ? <span className="rounded-full bg-white/25 px-2 py-0.5 text-xs font-black">⚡ Superset</span> : null}
-        </div>
-        <p className="mt-1 text-sm opacity-80">{gradeText}</p>
-
-        {/* Stats row */}
-        <div className="mt-5 grid grid-cols-4 gap-2">
-          {[
-            { label: t('summary_duration'), value: `${session?.duration_minutes}`, unit: 'min' },
-            { label: t('summary_exercises'), value: s?.exerciseCount, unit: '' },
-            { label: t('summary_sets'), value: s?.totalSets, unit: '' },
-            { label: t('summary_volume'), value: `${volumeArrow ? `${volumeArrow} ` : ''}${volumeDisplay}`, unit: 'kg', color: volumeColor, sub: volumeDiffDisplay },
-          ].map((stat) => (
-            <div key={stat.label} className="rounded-xl bg-white/15 p-3 text-center">
-              <div className="text-xl font-black" style={stat.color ? { color: stat.color } : undefined}>{stat.value}<span className="text-xs font-bold opacity-70"> {stat.unit}</span></div>
-              {stat.sub ? <div className="mt-1 text-[10px] font-black" style={{ color: stat.color }}>{stat.sub}</div> : null}
-              <div className="mt-0.5 text-[11px] opacity-70">{stat.label}</div>
-            </div>
-          ))}
-        </div>
-
-        {/* Improved badge */}
-        {(s?.comparableCount ?? s?.exerciseCount) > 0 && (
-          <div className="mt-3 flex items-center gap-1.5 rounded-xl bg-white/20 px-3 py-2 text-sm font-bold">
-            <TrendingUp size={15} />
-            {t('summary_improved', s.improvedCount, s.comparableCount ?? s.exerciseCount)}
-          </div>
-        )}
-      </div>
-
-      {/* Exercise list */}
-      <div className="space-y-2">
-        {exercises?.map((exercise) => {
-          const improved = exercise.progress === 'improved';
-          return (
-            <div key={exercise.id} className={`flex items-center gap-3 rounded-xl border p-3 ${improved ? 'border-emerald-200 bg-emerald-50' : 'border-slate-200 bg-white'}`}>
-              {exercise.imageUrl
-                ? <img src={exercise.imageUrl} className="h-10 w-10 shrink-0 rounded bg-white object-contain" />
-                : <span className="grid h-10 w-10 shrink-0 place-items-center rounded bg-slate-100 text-xl">🏋️</span>}
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-bold">{exercise.name}</p>
-                <p className="text-xs text-slate-500">{exerciseResultText(exercise, t)}</p>
-                <ExerciseProgressLine exercise={exercise} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Actions */}
-      <div className="flex gap-2">
-        <button className="ghost-btn flex-1 flex items-center justify-center gap-2" disabled={generatingImage} onClick={handleShare}>
-          <Share2 size={16} /> {generatingImage ? '...' : t('summary_share')}
-        </button>
-        <button className="ghost-btn flex items-center justify-center gap-1 px-3" disabled={generatingImage} onClick={handleDownload} title={t('summary_download')}>
-          ⬇
-        </button>
-        <button className="primary flex-1" onClick={onClose}>{t('summary_close')}</button>
-      </div>
-      {showDonate && <DonatePopup onClose={() => setShowDonate(false)} />}
-    </section>
-  );
-}
-
-const DONATE_PROMPT_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
-
-function shouldShowDonatePrompt(userId) {
-  const firstSeenKey = `gymFirstSeenAt:${userId}`;
-  let firstSeen = Number(localStorage.getItem(firstSeenKey) || 0);
-  if (!firstSeen) {
-    firstSeen = Date.now();
-    localStorage.setItem(firstSeenKey, String(firstSeen));
-    return false;
-  }
-  if (Date.now() - firstSeen < DONATE_PROMPT_INTERVAL_MS) return false;
-  const key = `gymDonatePromptLast:${userId}`;
-  const last = Number(localStorage.getItem(key) || 0);
-  return Date.now() - last >= DONATE_PROMPT_INTERVAL_MS;
-}
-
-function markDonatePromptShown(userId) {
-  localStorage.setItem(`gymDonatePromptLast:${userId}`, String(Date.now()));
-}
-
-function DonatePopup({ onClose }) {
-  const t = useLang();
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" onClick={onClose}>
-      <div className="w-full max-w-sm rounded-2xl overflow-hidden shadow-2xl" style={{ background: 'linear-gradient(135deg,#1e3a5f,#064e3b)' }} onClick={(e) => e.stopPropagation()}>
-        <div className="px-5 py-6 text-center">
-          <p className="text-lg font-black text-white">☕ {t('donate_title')}</p>
-          <p className="mt-2 text-sm text-emerald-200/80">{t('donate_desc')}</p>
-          <div className="mt-5 flex gap-3">
-            <a href="https://ko-fi.com/leonbell" target="_blank" rel="noreferrer"
-              className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-white/15 py-2.5 text-sm font-bold text-white backdrop-blur transition hover:bg-white/25 active:scale-95">
-              ☕ Ko-fi
-            </a>
-            <a href="https://paypal.me/leonbell95" target="_blank" rel="noreferrer"
-              className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-white/15 py-2.5 text-sm font-bold text-white backdrop-blur transition hover:bg-white/25 active:scale-95">
-              💳 PayPal
-            </a>
-          </div>
-          <button className="mt-4 text-sm font-bold text-emerald-200/70" onClick={onClose}>{t('close')}</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function SummaryModal({ summary, settings, onClose }) {
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" style={{ paddingBottom: 'calc(1rem + 4.5rem + env(safe-area-inset-bottom))' }} onClick={onClose}>
-      <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl overflow-y-auto p-4" style={{ maxHeight: 'calc(85vh - 4.5rem)' }} onClick={(e) => e.stopPropagation()}>
-        <WorkoutSummary summary={summary} settings={settings} onClose={onClose} />
-      </div>
-    </div>
-  );
-}
 
 // ExerciseAlbumStrip — dải chọn bài kiểu album nhạc (coverflow): bài giữa to nhất, lướt trái phải, chạm bài giữa để chọn
 function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
@@ -7516,14 +5823,16 @@ function ExerciseAlbumStrip({ exercises, index, onSelect, onClose }) {
 }
 
 // Mục tiêu reps + chiều tiến bộ của bài, và lý do mức tạ hôm nay được đề xuất như vậy
-function ProgressRulePanel({ exercise, plan, enabled, unit, targetReps, direction, onChange }) {
+function ProgressRulePanel({ exercise, plan, enabled, unit, targetReps, rangeMin = 0, direction, onChange }) {
   const t = useLang();
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(String(targetReps));
   useEffect(() => { setDraft(String(targetReps)); }, [targetReps, exercise?.id]);
   const assisted = isAssistedExercise(exercise, direction);
   const step = unit === 'lb' ? '5 lb' : '2.5 kg';
+  const ranged = rangeMin > 0 && rangeMin < targetReps;
   const message = !enabled ? t('rule_off')
+    : ranged && plan.advance !== null ? (plan.advance ? t(assisted ? 'u_range_reduce' : 'u_range_up', targetReps, step, rangeMin) : t('u_range_hold', rangeMin, targetReps))
     : plan.advance ? t(assisted ? 'rule_reduce' : 'rule_increase', targetReps, step)
       : plan.advance === false ? t('rule_hold', targetReps)
         : t(assisted ? 'rule_first_assist' : 'rule_first', targetReps);
@@ -7559,6 +5868,8 @@ function ProgressRulePanel({ exercise, plan, enabled, unit, targetReps, directio
   );
 }
 
+const SET_TYPES = ['working', 'warmup', 'drop', 'failure'];
+
 function WorkoutLogger({ userId, workout, settings, onClose }) {
   const t = useLang();
   const dialog = useAppDialog();
@@ -7580,8 +5891,17 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   // false | 'saving' | 'saved'. Chỉ nhả sau khi set đã tick được vẽ lại: nhả ngay khi server trả lời thì cú bấm
   // thứ hai vẫn thấy set chưa tick và ghi thêm một set nữa.
   const savingSetRef = React.useRef(false);
+  const jumpAskRef = React.useRef(false);
+  const confirmedJumpRef = React.useRef('');
   const lastTickRef = React.useRef({ setIndex: null, at: 0 });
   useEffect(() => { if (savingSetRef.current === 'saved') savingSetRef.current = false; }, [sets]);
+  useEffect(() => {
+    for (const item of [data?.exercises?.[index - 1], data?.exercises?.[index + 1]]) {
+      for (const url of [item?.imageUrl, item?.gifUrl]) {
+        if (url) new Image().src = url;
+      }
+    }
+  }, [index, data]);
   const noteTimerRef = React.useRef(null);
   const [prStats, setPrStats] = useState(null);
   const [note, setNote] = useState('');
@@ -7802,10 +6122,12 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       const nextDirection = payload.loadDirection || 'auto';
       const repGoal = Number(payload.targetReps || settings?.default_reps || 12);
       const usesWeightAndReps = templateHasWeight(nextTemplate) && templateHasReps(nextTemplate);
+      const warmups = (payload.previous || []).filter((row) => row.set_type === 'warmup').length;
+      const rangeMin = Number(settings?.rep_range_min || 0);
       const plan = nextLoadPlan({
         previous: payload.previous || [],
         targetReps: repGoal,
-        targetSets: target,
+        targetSets: Math.max(1, target - warmups),
         stepKg: defaultWeightUnit === 'lb' ? lbToKg(5) : 2.5,
         assisted: isAssistedExercise(exercise, nextDirection),
         enabled: Boolean(settings?.progressive_overload) && usesWeightAndReps
@@ -7824,7 +6146,8 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
         const defaultWeightKg = payload.defaultWeightKg ?? null;
         // Mỗi set theo đúng set tương ứng của buổi trước (giữ được pyramid/drop set), cộng/trừ một nấc nếu đã đạt mục tiêu.
         // Số nhập tay chỉ được ưu tiên khi người dùng đã sửa nó sau buổi trước.
-        const suggestedPreviousWeight = previous ? applyLoadDelta(previous.weight_kg, plan.deltaKg) : undefined;
+        const warmup = previous?.set_type === 'warmup';
+        const suggestedPreviousWeight = previous ? applyLoadDelta(previous.weight_kg, warmup ? 0 : plan.deltaKg) : undefined;
         const manualIsNewer = (kg) => kg !== null && kg !== undefined && (!previous || Math.abs(Number(kg) - Number(previous.weight_kg || 0)) > 0.3);
         const manualLbActive = nextInputOptions.template.weightMode === 'MANUAL' && nextInputOptions.template.manualUnit === 'lb';
         const preferredManualKg = !manualLbActive && manualIsNewer(savedManualKg) ? savedManualKg : null;
@@ -7841,13 +6164,14 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
             : 0,
           manualKg,
           manualLb,
-          reps: templateHasReps(nextTemplate) ? (plan.advance ? repGoal : (previous?.reps ?? lastCurrent?.reps ?? defaultReps)) : 0,
+          reps: templateHasReps(nextTemplate) ? (plan.advance && !warmup ? (rangeMin > 0 && rangeMin < repGoal ? rangeMin : repGoal) : (previous?.reps ?? lastCurrent?.reps ?? defaultReps)) : 0,
           metrics: { ...(previous?.metrics || {}), ...(lastCurrent?.metrics || {}) },
+          setType: previous?.set_type || 'working',
           done: false
         };
       };
       if (current.length) {
-        const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, done: true }));
+        const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, setType: row.set_type || 'working', done: true }));
         const total = Math.max(target, doneSets.length);
         const drafts = Array.from({ length: Math.max(0, total - doneSets.length) }, (_, offset) => buildDraftSet(doneSets.length + offset + 1));
         setSets([...doneSets, ...drafts]);
@@ -7864,7 +6188,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
         const queuedLogs = getOfflineQueue(userId)
           .filter((entry) => entry.type === 'log' && Number(entry.sessionId) === Number(workout.sessionId) && String(entry.exerciseId) === requestedExerciseId)
           .sort((a, b) => Number(a.setIndex) - Number(b.setIndex))
-          .map((entry) => ({ id: entry.localLogId, set_index: entry.setIndex, weight_kg: entry.weightKg, weight_unit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {} }));
+          .map((entry) => ({ id: entry.localLogId, set_index: entry.setIndex, weight_kg: entry.weightKg, weight_unit: entry.weightUnit, reps: entry.reps, metrics: entry.metrics || {}, set_type: entry.setType || 'working' }));
         const saved = readApiCache(`/api/offline-sets?userId=${userId}`)?.[requestedExerciseId] || { previous: [] };
         const pendingPreferences = getOfflineQueue(userId)
           .filter((entry) => entry.type === 'exercisePreferenceUpdate' && String(entry.exerciseId) === requestedExerciseId)
@@ -8006,7 +6330,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       await api(`/api/exercises/${exercise.id}/preferences`, { method: 'PUT', body: JSON.stringify({ userId, targetSets, weightMode, manualUnit, logTemplate, metricSchema, inputOptions, ...preferencePatch }) });
     }
     if (updatedSet?.done && updatedSet.id) {
-      await api(`/api/logs/${updatedSet.id}`, { method: 'PATCH', body: JSON.stringify({ userId, weightKg: updatedSet.weightKg, weightUnit: currentWeightUnit(), reps: updatedSet.reps, metrics: updatedSet.metrics || {} }) });
+      await api(`/api/logs/${updatedSet.id}`, { method: 'PATCH', body: JSON.stringify({ userId, weightKg: updatedSet.weightKg, weightUnit: currentWeightUnit(), reps: updatedSet.reps, metrics: updatedSet.metrics || {}, setType: updatedSet.setType || 'working' }) });
     }
   };
   const currentWeightUnit = () => weightMode === 'LB' || (weightMode === 'MANUAL' && manualUnit === 'lb') ? 'lb' : 'kg';
@@ -8036,7 +6360,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     setManualUnit(unit);
     const current = payload.current || [];
     const manualSetMap = new Map((payload.manualSets || []).map((row) => [row.setIndex, row]));
-    const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, weightUnit: row.weight_unit || 'kg', manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, done: true }));
+    const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, weightUnit: row.weight_unit || 'kg', manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, setType: row.set_type || 'working', done: true }));
     const lastMetricSource = [...doneSets].reverse().find((set) => set.metrics?.duration_unit || set.metrics?.distance_unit)?.metrics || {};
     const savedDurationUnit = ['sec', 'min'].includes(payload.defaultDurationUnit) ? payload.defaultDurationUnit : null;
     const savedDistanceUnit = ['km', 'mile', 'm'].includes(payload.defaultDistanceUnit) ? payload.defaultDistanceUnit : null;
@@ -8210,6 +6534,21 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     // Tick: bắt buộc theo thứ tự
     const prevUndone = sets.find((s) => !s.done && s.setIndex < set.setIndex);
     if (prevUndone) return;
+    // Tăng quá 50% so với lần trước thì hỏi lại (hay gặp khi lẫn kg với lb)
+    if (jumpAskRef.current) return;
+    if (set.setType !== 'warmup' && templateHasWeight(logTemplate) && normalizeTemplate(logTemplate) !== 'bodyweight' && !isAssistedExercise(exercise, loadDirection)) {
+      const best = Math.max(0, ...previousSets.filter((row) => row.set_type !== 'warmup').map((row) => Number(row.weight_kg || 0)));
+      const weight = Number(currentLogWeightKg(set) || 0);
+      const key = `${exercise.id}:${weight}`;
+      if (best > 0 && weight > best * 1.5 && confirmedJumpRef.current !== key) {
+        jumpAskRef.current = true;
+        const unit = currentWeightUnit();
+        const ok = await dialog.confirm(t('u_jump_confirm', `${displayWeight(weight, unit)} ${unit}`, `${displayWeight(best, unit)} ${unit}`));
+        jumpAskRef.current = false;
+        if (!ok) return;
+        confirmedJumpRef.current = key;
+      }
+    }
     // Bấm đúp khi mạng chậm: lần bấm thứ hai không được ghi thêm một set nữa
     if (savingSetRef.current) return;
     const weightUnit = currentLogWeightUnit();
@@ -8220,7 +6559,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     const sessionPending = isLocalSessionId(realSessionId(workout.sessionId));
     if (!isOnline || sessionPending) {
       // Offline: lưu queue, dùng temp ID
-      addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
+      addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, setType: set.setType || 'working', isSuperset: Boolean(supersetContext) });
       savingSetRef.current = 'saved';
       lastTickRef.current = { setIndex: set.setIndex, at: Date.now() };
       setSets((old) => old.map((item) => item.setIndex === set.setIndex ? { ...item, id: tempId, weightKg: logWeightKg, weightUnit, done: true } : item));
@@ -8232,9 +6571,9 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     let result;
     savingSetRef.current = 'saving';
     try {
-      result = await api(`/api/sessions/${realSessionId(workout.sessionId)}/logs`, { method: 'POST', body: JSON.stringify({ userId, clientId: `${userId}:${tempId}`, exerciseId: exercise.id, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) }) });
+      result = await api(`/api/sessions/${realSessionId(workout.sessionId)}/logs`, { method: 'POST', body: JSON.stringify({ userId, clientId: `${userId}:${tempId}`, exerciseId: exercise.id, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, setType: set.setType || 'working', isSuperset: Boolean(supersetContext) }) });
       // Set đã lưu xong; tuỳ chọn của bài lưu lỗi thì cũng không được làm set hiện thành chưa tập
-      void saveWeightPreference({ defaultReps: set.reps, defaultWeightKg: logWeightKg, weightMode, logTemplate, metricSchema, inputOptions }).catch((error) => console.warn('Save exercise preference failed', error));
+      if (set.setType !== 'warmup') void saveWeightPreference({ defaultReps: set.reps, defaultWeightKg: logWeightKg, weightMode, logTemplate, metricSchema, inputOptions }).catch((error) => console.warn('Save exercise preference failed', error));
       if (weightMode === 'MANUAL') void saveManualSet(set.setIndex, manualUnit === 'lb' ? { manualWeightLb: Number(kgToLb(logWeightKg).toFixed(1)) } : { manualWeightKg: logWeightKg }).catch(() => {});
     } catch (error) {
       // Server trả lỗi thật thì báo; rớt mạng/quá giờ thì xếp hàng (trùng clientId nên không sợ ghi hai lần)
@@ -8243,7 +6582,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
         dialog.alert(error.message);
         return;
       }
-      addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, isSuperset: Boolean(supersetContext) });
+      addToOfflineQueue(userId, { type: 'log', localLogId: tempId, sessionId: workout.sessionId, exerciseId: exercise.id, setIndex: set.setIndex, weightKg: logWeightKg, weightUnit, reps: set.reps, metrics: set.metrics || {}, setType: set.setType || 'working', isSuperset: Boolean(supersetContext) });
       result = { id: tempId };
     }
     savingSetRef.current = 'saved';
@@ -8309,13 +6648,23 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       onClose();
       return;
     }
+    const sessionName = data?.routine?.name || data?.group?.name || t('workout_session_title');
+    // Không có mạng: tính kết quả ngay trên máy rồi vẫn hiện màn kết thúc
+    const finishOffline = async (sessionId) => {
+      try {
+        const current = { ...data, exercises: (data.exercises || []).map((item) => (item.id === exercise.id ? { ...item, sets } : item)) };
+        setSummary({ ...(await localSummary({ userId, sessionId, data: current, sessionName })), offline: true });
+      } catch {
+        onClose();
+      }
+    };
     // Offline: queue complete action + optimistic update dashboard cache
     if (!isOnline) {
       const summaryRow = buildOptimisticCompleteRow(userId, workout.sessionId, data);
       addToOfflineQueue(userId, { type: 'complete', sessionId: workout.sessionId, summaryRow });
       optimisticCompleteSession(userId, workout.sessionId, data, summaryRow);
       localStorage.removeItem(`familyGymWorkout:${userId}`);
-      onClose();
+      await finishOffline(workout.sessionId);
       return;
     }
     // Flush offline queue trước khi complete để không mất set nào
@@ -8337,7 +6686,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
       addToOfflineQueue(userId, { type: 'complete', sessionId, summaryRow });
       optimisticCompleteSession(userId, sessionId, data, summaryRow);
       localStorage.removeItem(`familyGymWorkout:${userId}`);
-      onClose();
+      await finishOffline(sessionId);
       return;
     }
     localStorage.removeItem(`familyGymWorkout:${userId}`);
@@ -8348,7 +6697,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     // Fetch detail cho summary card
     try {
       const detail = await api(`/api/sessions/${sessionId}/detail?userId=${userId}`);
-      setSummary({ detail, sessionName: data?.routine?.name || data?.group?.name || t('workout_session_title') });
+      setSummary({ detail, sessionName });
     } catch {
       onClose();
     }
@@ -8833,7 +7182,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
   );
 
   // Hiển thị summary card sau khi hoàn thành
-  if (summary) return <WorkoutSummary summary={summary} settings={settings} onClose={onClose} userId={userId} checkDonate />;
+  if (summary) return <Finish summary={summary} offline={summary.offline} settings={settings} onClose={onClose} />;
 
   return (
     <section className="space-y-4 text-black">
@@ -9054,6 +7403,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
               unit={defaultWeightUnit}
               targetReps={targetReps}
               direction={loadDirection}
+              rangeMin={Number(settings?.rep_range_min || 0)}
               onChange={saveProgressRule}
             />
           )}
@@ -9067,7 +7417,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
                 const lastDoneIndex = [...sets].filter((s) => s.done).sort((a, b) => b.setIndex - a.setIndex)[0]?.setIndex;
                 const lockedDone = set.done && set.setIndex !== lastDoneIndex;
                 const locked = lockedUndone || lockedDone;
-                const isPR = set.done && Boolean(
+                const isPR = set.done && set.setType !== 'warmup' && Boolean(
                   (prStats?.primary && setBeatsPrItem(set, logTemplate, prStats.primary, settings)) ||
                   (normalizeTemplate(logTemplate) === 'running' && runningPaceBeatsBucketPr(set, prStats))
                 );
@@ -9077,9 +7427,14 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
                     <div className={`set-table-row ${set.done ? 'done' : ''}`}>
                       <div className="set-main-field">
                         <span className="set-cell-label">{t('detail_sets')}</span>
-                        <strong className="set-number">
-                          {isPR ? <span>🏆</span> : set.setIndex}
-                        </strong>
+                        <button type="button" className={`set-number set-type ${set.setType || 'working'}`} aria-label={`${t('u_set_type')} ${set.setIndex}: ${t(`u_type_${set.setType || 'working'}`)}`}
+                          onClick={() => {
+                            const next = SET_TYPES[(SET_TYPES.indexOf(set.setType || 'working') + 1) % SET_TYPES.length];
+                            showToast(`Set ${set.setIndex}: ${t(`u_type_${next}`)}`, undefined, 1500);
+                            updateSet(set.setIndex, { setType: next });
+                          }}>
+                          {isPR ? <span>🏆</span> : set.setType && set.setType !== 'working' ? t(`u_mark_${set.setType}`) : set.setIndex}
+                        </button>
                       </div>
                       <div className="set-main-field">
                         <span className="set-cell-label">{t('workout_prev_btn')}</span>
@@ -9323,131 +7678,6 @@ function WheelPicker({ value, options, suffix = '', onChange, dense = false, for
   );
 }
 
-function LegacyWheelPicker({ value, options, suffix = '', onChange }) {
-  const rootRef = React.useRef(null);
-  const dragState = React.useRef(null);
-  const wheelLock = React.useRef(false);
-  const [dragOffset, setDragOffset] = useState(0);
-  const [settling, setSettling] = useState(false);
-  const itemHeight = 34;
-  const currentIndex = Math.max(0, options.findIndex((option) => Number(option) === Number(value)));
-
-  useEffect(() => {
-    if (!dragState.current) setDragOffset(0);
-  }, [currentIndex]);
-
-  useEffect(() => {
-    const node = rootRef.current;
-    if (!node) return undefined;
-    const stopPageWheel = (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (wheelLock.current) return;
-      stepBy(event.deltaY > 0 ? 1 : -1);
-    };
-    node.addEventListener('wheel', stopPageWheel, { passive: false });
-    return () => node.removeEventListener('wheel', stopPageWheel);
-  }, [currentIndex, value, options]);
-
-  const commitIndex = (nextIndex) => {
-    const clampedIndex = Math.max(0, Math.min(options.length - 1, nextIndex));
-    const next = options[clampedIndex];
-    setSettling(true);
-    setDragOffset(0);
-    window.setTimeout(() => setSettling(false), 160);
-    if (Number(next) !== Number(value)) onChange(next);
-  };
-
-  const stepBy = (direction) => {
-    wheelLock.current = true;
-    window.setTimeout(() => { wheelLock.current = false; }, 90);
-    commitIndex(currentIndex + direction);
-  };
-
-  const startDrag = (clientY, pointerId, target) => {
-    target.setPointerCapture?.(pointerId);
-    dragState.current = { startY: clientY, lastY: clientY, lastTime: performance.now(), velocity: 0 };
-    setSettling(false);
-  };
-
-  const moveDrag = (clientY) => {
-    const drag = dragState.current;
-    if (!drag) return;
-    const now = performance.now();
-    const distance = clientY - drag.startY;
-    const deltaTime = Math.max(1, now - drag.lastTime);
-    drag.velocity = (clientY - drag.lastY) / deltaTime;
-    drag.lastY = clientY;
-    drag.lastTime = now;
-    setDragOffset(Math.max(-itemHeight * 2.5, Math.min(itemHeight * 2.5, distance)));
-  };
-
-  const endDrag = () => {
-    const drag = dragState.current;
-    if (!drag) return;
-    dragState.current = null;
-    const projected = dragOffset + drag.velocity * 90;
-    const pickedDelta = Math.round(projected / itemHeight);
-    commitIndex(currentIndex - pickedDelta);
-  };
-
-  return (
-    <div
-      ref={rootRef}
-      className="wheel-column"
-      role="listbox"
-      tabIndex={0}
-      onPointerDown={(event) => startDrag(event.clientY, event.pointerId, event.currentTarget)}
-      onPointerMove={(event) => moveDrag(event.clientY)}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onKeyDown={(event) => {
-        if (event.key === 'ArrowDown') {
-          event.preventDefault();
-          commitIndex(currentIndex + 1);
-        }
-        if (event.key === 'ArrowUp') {
-          event.preventDefault();
-          commitIndex(currentIndex - 1);
-        }
-      }}
-    >
-      <div className="wheel-highlight" />
-      <div
-        className={`wheel-options ${settling ? 'settling' : ''}`}
-        style={{ '--wheel-offset': `${dragOffset}px` }}
-      >
-        {options.map((item, index) => {
-          const distance = index - currentIndex - dragOffset / itemHeight;
-          const hidden = Math.abs(distance) > 4;
-          const selected = Math.abs(distance) < 0.48;
-          return (
-            <button
-              key={item}
-              type="button"
-              role="option"
-              aria-selected={Number(item) === Number(value)}
-              className={`wheel-option ${selected ? 'active' : ''}`}
-              style={{
-                '--wheel-y': `${distance * itemHeight}px`,
-                '--wheel-rotate': `${distance * -18}deg`,
-                '--wheel-scale': Math.max(0.78, 1 - Math.abs(distance) * 0.08),
-                '--wheel-opacity': hidden ? 0 : Math.max(0.2, 1 - Math.abs(distance) * 0.22),
-                visibility: hidden ? 'hidden' : 'visible'
-              }}
-              onClick={(event) => {
-                event.stopPropagation();
-                commitIndex(index);
-              }}
-            >
-              {item}{suffix}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
 
 function WeightHistoryPanel({ weightRows, t, settings }) {
   const [visibleCount, setVisibleCount] = useState(5);
@@ -10125,6 +8355,7 @@ function BodyCompositionSection({ userId, settings }) {
       {rows.length ? (
         <EChart option={chartOption} height={240} />
       ) : <p className="text-slate-600">{t('bodycomp_no_data')}</p>}
+      <CompareScans logs={logs} settings={settings} />
       {detailOpen && latestRow && (
         <BodyCompositionDetailPopup
           metricDef={metricDef}
@@ -10149,7 +8380,7 @@ function Analytics({ userId, settings }) {
   const [analytics, setAnalytics] = useState({ exercises: [], exerciseRows: [], routines: [], sessionRows: [] });
   const [weights, setWeights] = useState([]);
   const [chartMode, setChartMode] = useState('exercise');
-  const [rangeKey, setRangeKey] = useState('7d');
+  const [rangeKey, setRangeKey] = useState('3m');
   const [selectedExerciseId, setSelectedExerciseId] = useState('');
   const [selectedRoutineName, setSelectedRoutineName] = useState('');
 
@@ -10212,11 +8443,13 @@ function Analytics({ userId, settings }) {
   return (
     <section className="space-y-4">
       <h2 className="section-title">{t('analytics_title')}</h2>
+      <Conclusion rows={filterByRange(analytics.exerciseRows || [], 'day', rangeKey)} />
       <div className="range-bar">
         {rangeOptions.map(([key, label]) => (
           <button key={key} className={rangeKey === key ? 'active' : ''} onClick={() => setRangeKey(key)}>{label}</button>
         ))}
       </div>
+      <WeekBody userId={userId} settings={settings} />
       <div className="weight-hero-card">
         <div>
           <p className="text-sm font-bold text-white/75">{t('analytics_weight_current')}</p>
@@ -10259,7 +8492,7 @@ function Analytics({ userId, settings }) {
                 tickMargin={14}
                 minTickGap={22}
               />
-              <YAxis stroke="#6b668a" tickMargin={10} />
+              <YAxis stroke="#6b668a" tickMargin={10} domain={[(min) => Math.floor(min - 0.5), (max) => Math.ceil(max + 0.5)]} />
               <Tooltip labelFormatter={(value) => formatDateTime(value, settings, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} />
               <Area type="monotone" dataKey="weight" name={t('analytics_weight_label')} stroke="#2563eb" strokeWidth={3} fill="url(#weightFill)" dot />
             </AreaChart>
@@ -10354,7 +8587,7 @@ function Analytics({ userId, settings }) {
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                       <XAxis dataKey="ts" type="number" domain={chartDomain} stroke="#94a3b8" tick={{ fontSize: 11 }} tickFormatter={(v) => formatDate(v, settings, { day: '2-digit', month: '2-digit' })} />
                       <YAxis stroke="#94a3b8" tick={{ fontSize: 11 }} tickFormatter={(v) => formatVolume(v) || v} />
-                      <Tooltip labelFormatter={(v) => formatDate(v, settings, { day: '2-digit', month: '2-digit' })} formatter={(v) => [formatVolume(v), 'Volume']} />
+                      <Tooltip labelFormatter={(v) => formatDate(v, settings, { day: '2-digit', month: '2-digit' })} formatter={(v) => [formatVolume(v), t('analytics_volume_chart')]} />
                       <Area type="monotone" dataKey="volume" stroke="#10b981" fill="url(#volFill)" strokeWidth={2} dot={false} />
                     </AreaChart>
                   </ResponsiveContainer>
@@ -10363,17 +8596,18 @@ function Analytics({ userId, settings }) {
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="rounded-lg bg-slate-50 p-2">
                     <p className="text-lg font-black">{exerciseChartRows.reduce((s,r) => s+Number(r.sets||0), 0)}</p>
-                    <p className="text-xs text-slate-500">total sets</p>
+                    <p className="text-xs text-slate-500">{t('u_stat_total_sets')}</p>
                   </div>
                   <div className="rounded-lg bg-slate-50 p-2">
                     <p className="text-lg font-black">{(chartAssisted ? Math.min : Math.max)(...exerciseChartRows.map(r => Number(r.display_weight||0)))}</p>
-                    <p className="text-xs text-slate-500">best {exerciseChartUnit}</p>
+                    <p className="text-xs text-slate-500">{t('u_stat_best')} {exerciseChartUnit}</p>
                   </div>
                   <div className="rounded-lg bg-slate-50 p-2">
                     <p className="text-lg font-black">{exerciseChartRows.length}</p>
                     <p className="text-xs text-slate-500">{t('weekly_stat_sessions')}</p>
                   </div>
                 </div>
+                <ExerciseHistory rows={rowsWithPR} unit={exerciseChartUnit} convert={displayWeight} settings={settings} />
               </div>
               );
             })() : (
@@ -10415,571 +8649,26 @@ function Analytics({ userId, settings }) {
   );
 }
 
-// Scroll-to-pick wheel instead of a tap-to-open search dropdown — `exercises` here is only the
-// (usually short) set already logged with progress data, not the full exercise library, so a
-// search box isn't needed to keep the list scannable.
+// Chọn bài bằng hình: chỉ ảnh tĩnh để không phải tải hàng loạt ảnh động
 function ExerciseProgressPicker({ exercises, value, onChange }) {
   const t = useLang();
-  // Uses ReactWheelPicker/WheelPickerWrapper directly instead of the generic `WheelPicker` helper
-  // (used elsewhere for plain numeric values like weight/reps) — an exercise needs its GIF
-  // thumbnail next to the name to actually be recognizable while scrolling, which formatLabel's
-  // plain-text slot can't provide, and needs a taller row/picker than the compact numeric pickers
-  // to fit that thumbnail without feeling cramped.
-  // useMemo has to run before the "no exercises" early return below — hooks can never be called
-  // conditionally, and this component re-renders both with and without exercises.
-  const pickerOptions = useMemo(() => exercises.map((exercise) => ({
-    value: String(exercise.id),
-    label: (
-      <span className="exercise-wheel-label">
-        <GifThumb exercise={exercise} className="h-[72px] w-[72px]" rounded="rounded-md" autoplay />
-        <strong>{exercise.name}</strong>
-      </span>
-    ),
-    textValue: exercise.name
-  })), [exercises]);
-
-  if (!exercises.length) return <p className="mb-3 text-sm text-slate-400">{t('analytics_no_exercises')}</p>;
-
-  const currentValue = String(value || exercises[0].id);
-
-  // With only one exercise there's nothing to pick between — the wheel library requires
-  // visibleCount to be a multiple of 4 (every non-multiple-of-4 value renders every row but the
-  // selected one as visibility:hidden, which is why this looked "empty" before), so it can't be
-  // shrunk down to fit just 1 real row anyway. A single exercise gets a plain static row instead.
-  if (exercises.length === 1) {
-    return (
-      <div className="mb-3">
-        <span className="exercise-wheel-label exercise-wheel-single">
-          <GifThumb exercise={exercises[0]} className="h-[72px] w-[72px]" rounded="rounded-md" autoplay />
-          <strong>{exercises[0].name}</strong>
-        </span>
-      </div>
-    );
-  }
-
-  const changeValue = (nextValue) => {
-    const matched = exercises.find((exercise) => String(exercise.id) === String(nextValue));
-    if (matched) onChange(matched.id);
-  };
-
+  if (!exercises.length) return <p className="mb-3 text-sm text-slate-500">{t('analytics_no_exercises')}</p>;
+  const current = String(value || exercises[0].id);
   return (
-    <div className="mb-3">
-      <WheelPickerWrapper className="exercise-wheel-picker">
-        <ReactWheelPicker
-          value={currentValue}
-          options={pickerOptions}
-          onValueChange={changeValue}
-          infinite={false}
-          visibleCount={8}
-          optionItemHeight={84}
-          dragSensitivity={3}
-          scrollSensitivity={5}
-          classNames={{
-            optionItem: 'exercise-wheel-option',
-            highlightWrapper: 'exercise-wheel-highlight-wrapper',
-            highlightItem: 'exercise-wheel-highlight'
-          }}
-        />
-      </WheelPickerWrapper>
+    <div className="ustrip mb-3">
+      {exercises.map((exercise) => (
+        <button type="button" key={exercise.id} aria-pressed={current === String(exercise.id)} className={`utile ${current === String(exercise.id) ? 'sel' : ''}`} onClick={() => onChange(exercise.id)}>
+          <ExerciseImage exercise={{ ...exercise, gifUrl: '' }} showName />
+          <span>{exercise.name}</span>
+        </button>
+      ))}
     </div>
   );
 }
 
-function SettingsPage({ userId, boot, onChanged }) {
-  const t = useLang();
-  const dialog = useAppDialog();
-  const settings = boot.settings || {};
-  const [name, setName] = useState(boot.activeUser.name);
-  const [password, setPassword] = useState('');
-  const [passwordAgain, setPasswordAgain] = useState('');
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [timezone, setTimezone] = useState(boot.settings.timezone || fallbackDisplay.timezone);
-  const [locale, setLocale] = useState(boot.settings.locale || fallbackDisplay.locale);
-  const [heightCm, setHeightCm] = useState(boot.settings.height_cm || '');
-  const [defaultWeightUnit, setDefaultWeightUnit] = useState(boot.settings.default_weight_unit || 'kg');
-  const [avatarPreview, setAvatarPreview] = useState(boot.activeUser.avatar || '');
-  const [gender, setGender] = useState(settings.gender || '');
-  const [birthDate, setBirthDate] = useState(settings.birth_date || '');
-  const [heightUnit, setHeightUnit] = useState(settings.height_unit || 'cm');
-  const initialFtIn = cmToFeetInches(boot.settings.height_cm);
-  const [heightFeet, setHeightFeet] = useState(initialFtIn.feet);
-  const [heightInches, setHeightInches] = useState(initialFtIn.inches);
-  const [clockFormat, setClockFormat] = useState(settings.clock_format || '24h');
-  const [weeklyResetDay, setWeeklyResetDay] = useState(Number(settings.weekly_reset_day ?? 0));
-  const [restSeconds, setRestSeconds] = useState(settings.rest_seconds || 60);
-  const [defaultSets, setDefaultSets] = useState(settings.default_sets || 3);
-  const [defaultReps, setDefaultReps] = useState(settings.default_reps || 12);
-  const [weightStepsKg, setWeightStepsKg] = useState(() => parseWeightSteps(settings.weight_steps_kg, defaultKgOptions, 'kg'));
-  const [weightStepsLb, setWeightStepsLb] = useState(() => parseWeightSteps(settings.weight_steps_lb, defaultLbOptions, 'lb'));
-  const [newWeightKg, setNewWeightKg] = useState('');
-  const [newWeightLb, setNewWeightLb] = useState('');
-  const [progressiveOverload, setProgressiveOverload] = useState(Boolean(settings.progressive_overload));
-  const [soundRestDone, setSoundRestDone] = useState(Boolean(settings.sound_rest_done));
-  const [vibrateRestDone, setVibrateRestDone] = useState(Boolean(settings.vibrate_rest_done));
-  const [notifyRestDone, setNotifyRestDone] = useState(settings.notify_rest_done === undefined ? true : Boolean(settings.notify_rest_done));
-  const [countdown3s, setCountdown3s] = useState(Boolean(settings.countdown_3s));
-  const [autoNextSet, setAutoNextSet] = useState(Boolean(settings.auto_next_set));
-  const [keepScreenAwake, setKeepScreenAwake] = useState(Boolean(settings.keep_screen_awake));
-  const [notifyWorkout, setNotifyWorkout] = useState(Boolean(settings.notify_workout));
-  const [notifyWorkoutTime, setNotifyWorkoutTime] = useState(settings.notify_workout_time || '18:30');
-  const [notifyMissedWorkout, setNotifyMissedWorkout] = useState(Boolean(settings.notify_missed_workout));
-  const [notifyMissedWorkoutTime, setNotifyMissedWorkoutTime] = useState(settings.notify_missed_workout_time || '21:00');
-  const [notifyUnfinishedWorkout, setNotifyUnfinishedWorkout] = useState(Boolean(settings.notify_recovery));
-  const [notifyUnfinishedAfterMinutes, setNotifyUnfinishedAfterMinutes] = useState(settings.notify_unfinished_after_minutes || 180);
-  const [notifyWeighFrequency, setNotifyWeighFrequency] = useState(settings.notify_weigh_frequency || 'off');
-  const [notifyWeighTime, setNotifyWeighTime] = useState(settings.notify_weigh_time || '07:00');
-  const [notifyProgressPhotoFrequency, setNotifyProgressPhotoFrequency] = useState(settings.notify_progress_photo_frequency || 'off');
-  const [settingsError, setSettingsError] = useState('');
-  const [lockedWeightSteps, setLockedWeightSteps] = useState({ kg: [], lb: [] });
 
-  useEffect(() => {
-    let cancelled = false;
-    async function loadLockedWeightSteps() {
-      try {
-        const active = await api(`/api/sessions/active?userId=${userId}`);
-        const sessions = active?.sessions || (active?.session ? [active] : []);
-        const kg = [];
-        const lb = [];
-        await Promise.all(sessions.flatMap((sessionItem) => {
-          const sessionId = sessionItem.session?.id;
-          if (!sessionId) return [];
-          return (sessionItem.exercises || [])
-            .filter((exercise) => Number(exercise.completedSets || 0) > 0)
-            .map((exercise) => api(`/api/sessions/${sessionId}/exercises/${exercise.id}/sets?userId=${userId}`)
-              .then((payload) => {
-                for (const row of payload.current || []) {
-                  if (String(row.weight_unit || 'kg').toLowerCase() === 'lb') {
-                    lb.push(nearestOption(displayWeight(row.weight_kg, 'lb'), weightStepsLb));
-                  } else {
-                    kg.push(nearestOption(Number(row.weight_kg || 0), weightStepsKg));
-                  }
-                }
-              })
-              .catch(() => {}));
-        }));
-        if (!cancelled) {
-          setLockedWeightSteps({
-            kg: normalizeWeightSteps(kg, [], 'kg'),
-            lb: normalizeWeightSteps(lb, [], 'lb')
-          });
-        }
-      } catch {
-        if (!cancelled) setLockedWeightSteps({ kg: [], lb: [] });
-      }
-    }
-    loadLockedWeightSteps();
-    return () => { cancelled = true; };
-  }, [userId, weightStepsKg, weightStepsLb]);
 
-  // Đếm số settings chưa save
-  const initialRef = React.useRef({
-    name: boot.activeUser.name, timezone: boot.settings.timezone || fallbackDisplay.timezone,
-    locale: boot.settings.locale || fallbackDisplay.locale, heightCm: boot.settings.height_cm || '',
-    defaultWeightUnit: boot.settings.default_weight_unit || 'kg', gender: settings.gender || '',
-    birthDate: settings.birth_date || '', clockFormat: settings.clock_format || '24h',
-    restSeconds: settings.rest_seconds || 60, defaultSets: settings.default_sets || 3,
-    defaultReps: settings.default_reps || 12, progressiveOverload: Boolean(settings.progressive_overload),
-    weightStepsKg: parseWeightSteps(settings.weight_steps_kg, defaultKgOptions, 'kg'),
-    weightStepsLb: parseWeightSteps(settings.weight_steps_lb, defaultLbOptions, 'lb'),
-    soundRestDone: Boolean(settings.sound_rest_done), vibrateRestDone: Boolean(settings.vibrate_rest_done),
-    notifyRestDone: settings.notify_rest_done === undefined ? true : Boolean(settings.notify_rest_done),
-    countdown3s: Boolean(settings.countdown_3s), autoNextSet: Boolean(settings.auto_next_set), keepScreenAwake: Boolean(settings.keep_screen_awake),
-    weeklyResetDay: Number(settings.weekly_reset_day ?? 0),
-  });
-  const dirtyCount = useMemo(() => {
-    const init = initialRef.current;
-    return [
-      name !== init.name, password.trim() !== '', timezone !== init.timezone,
-      locale !== init.locale, String(heightCm) !== String(init.heightCm),
-      defaultWeightUnit !== init.defaultWeightUnit, gender !== init.gender,
-      birthDate !== init.birthDate, clockFormat !== init.clockFormat,
-      restSeconds !== init.restSeconds, defaultSets !== init.defaultSets,
-      defaultReps !== init.defaultReps, progressiveOverload !== init.progressiveOverload,
-      JSON.stringify(weightStepsKg) !== JSON.stringify(init.weightStepsKg),
-      JSON.stringify(weightStepsLb) !== JSON.stringify(init.weightStepsLb),
-      soundRestDone !== init.soundRestDone, vibrateRestDone !== init.vibrateRestDone,
-      notifyRestDone !== init.notifyRestDone,
-      countdown3s !== init.countdown3s, autoNextSet !== init.autoNextSet, keepScreenAwake !== init.keepScreenAwake,
-      avatarPreview !== (boot.activeUser.avatar || ''),
-      weeklyResetDay !== init.weeklyResetDay,
-    ].filter(Boolean).length;
-  }, [name, password, timezone, locale, heightCm, defaultWeightUnit, gender, birthDate,
-      clockFormat, restSeconds, defaultSets, defaultReps, progressiveOverload, soundRestDone,
-      vibrateRestDone, notifyRestDone, countdown3s, autoNextSet, keepScreenAwake, avatarPreview, weightStepsKg, weightStepsLb,
-      weeklyResetDay]);
-  const timezoneChoices = useMemo(timezoneSelectOptions, []);
-  const addUser = async () => {
-    const name = await dialog.prompt(t('settings_name'));
-    if (!name) return;
-    const username = await dialog.prompt(t('settings_username'));
-    if (!username) return;
-    const password = await dialog.prompt(t('settings_password'), { type: 'password' });
-    if (!password) return;
-    await api('/api/users', { method: 'POST', body: JSON.stringify({ userId, name, username, password }) });
-    location.reload();
-  };
-  const saveAll = async () => {
-    setSettingsError('');
-    try {
-      if (password.trim() || passwordAgain.trim()) {
-        if (password !== passwordAgain) {
-          setSettingsError(t('settings_password_mismatch'));
-          return;
-        }
-        if (!currentPassword) {
-          setSettingsError(t('settings_current_password_required'));
-          return;
-        }
-      }
-      const body = { userId };
-      if (name.trim()) body.name = name.trim();
-      if (password.trim()) { body.password = password.trim(); body.currentPassword = currentPassword; }
-      if (avatarPreview !== boot.activeUser.avatar) body.avatar = avatarPreview;
-      const hasUserChanges = body.name !== boot.activeUser.name || Boolean(body.password) || body.avatar !== undefined;
-      const updated = hasUserChanges
-        ? await api(`/api/users/${userId}`, { method: 'PATCH', body: JSON.stringify(body) })
-        : boot.activeUser;
-      if (updated?.token) {
-        setAuthToken(updated.token, Boolean(localStorage.getItem('familyGymUser')));
-        delete updated.token;
-      }
-      await api('/api/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({
-          userId,
-          timezone,
-          locale,
-          heightCm: heightUnit === 'ft-in' ? feetInchesToCm(heightFeet, heightInches) || null : heightCm || null,
-          defaultWeightUnit,
-          gender,
-          birthDate,
-          heightUnit,
-          clockFormat,
-          weeklyResetDay,
-          restSeconds,
-          defaultSets,
-          defaultReps,
-          weightStepsKg,
-          weightStepsLb,
-          progressiveOverload,
-          soundRestDone,
-          vibrateRestDone,
-          notifyRestDone,
-          countdown3s,
-          autoNextSet,
-          keepScreenAwake,
-          notifyWorkout,
-          notifyWorkoutTime,
-          notifyMissedWorkout,
-          notifyMissedWorkoutTime,
-          notifyRecovery: notifyUnfinishedWorkout,
-          notifyUnfinishedAfterMinutes,
-          notifyWeigh: notifyWeighFrequency !== 'off',
-          notifyWeighFrequency,
-          notifyWeighTime,
-          notifyProgressPhoto: notifyProgressPhotoFrequency !== 'off',
-          notifyProgressPhotoFrequency
-        })
-      });
-      const userStorage = localStorage.getItem('familyGymUser') ? localStorage : sessionStorage;
-      userStorage.setItem('familyGymUser', JSON.stringify({ ...updated, locale }));
-      localStorage.setItem('familyGymLocale', locale);
-      location.reload();
-    } catch (error) {
-      setSettingsError(error.message || 'Không lưu được cài đặt');
-    }
-  };
-  const pickAvatar = (file) => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setAvatarPreview(String(reader.result));
-    reader.readAsDataURL(file);
-  };
-  const importBackup = async (file, scope = 'user') => {
-    if (!file) return;
-    const backup = JSON.parse(await file.text());
-    const message = scope === 'admin' ? t('settings_admin_import_confirm') : t('settings_import_confirm');
-    if (!(await dialog.confirm(message))) return;
-    await api('/api/backup/import', {
-      method: 'POST',
-      body: JSON.stringify({ userId, scope, backup })
-    });
-    await dialog.alert(t('settings_import_done'));
-    location.reload();
-  };
-  return (
-    <section className="space-y-4">
-      <SettingsGroup title={t('settings_profile')}>
-        <div className="mb-4 flex items-center gap-3">
-          <div className="avatar-preview">{avatarContent(avatarPreview)}</div>
-          <label className="small-action cursor-pointer">
-            {t('settings_avatar_pick')}
-            <input className="hidden" type="file" accept="image/*" onChange={(event) => pickAvatar(event.target.files?.[0])} />
-          </label>
-          <button className="small-danger" onClick={() => setAvatarPreview(name.trim().slice(0, 2).toUpperCase())}>{t('settings_avatar_remove')}</button>
-        </div>
-        <label className="label">{t('settings_name')}</label>
-        <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
-        <label className="label mt-3">{t('settings_password')}</label>
-        <input className="input" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder={t('settings_current_password')} />
-        <input className="input" type="password" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('password_placeholder')} />
-        <label className="label mt-3">{t('settings_password_again')}</label>
-        <input className="input" type="password" value={passwordAgain} onChange={(e) => setPasswordAgain(e.target.value)} placeholder={t('settings_password_again')} />
-        <label className="label mt-3">{t('settings_gender')}</label>
-        <select className="input" value={gender} onChange={(event) => setGender(event.target.value)}>
-          <option value="">-</option>
-          <option value="male">{t('settings_gender_m')}</option>
-          <option value="female">{t('settings_gender_f')}</option>
-          <option value="other">{t('settings_gender_other')}</option>
-        </select>
-        <label className="label mt-3">{t('settings_birthdate')}</label>
-        <input className="input date-input" type="date" value={birthDate} onChange={(event) => setBirthDate(event.target.value)} />
-        <label className="label mt-3">{t('settings_height')}</label>
-        {heightUnit === 'ft-in' ? (
-          <div className="grid grid-cols-2 gap-2">
-            <input className="input" type="number" min="1" max="8" value={heightFeet} onChange={(event) => setHeightFeet(event.target.value)} placeholder="feet" />
-            <input className="input" type="number" min="0" max="11" value={heightInches} onChange={(event) => setHeightInches(event.target.value)} placeholder="inch" />
-          </div>
-        ) : (
-          <input className="input" type="number" min="50" max="260" step="0.5" value={heightCm} onChange={(event) => setHeightCm(event.target.value)} placeholder={t('height_placeholder')} />
-        )}
-      </SettingsGroup>
 
-      <SettingsGroup title={t('settings_body')}>
-        <SettingsToggle label={t('settings_weight_unit_label')} value={defaultWeightUnit} onChange={setDefaultWeightUnit} options={[['kg', 'Kg'], ['lb', 'Lb']]} />
-        <SettingsToggle label={t('settings_height_unit_label')} value={heightUnit} onChange={setHeightUnit} options={[['cm', 'cm'], ['ft-in', 'ft-in']]} />
-        <SettingsToggle label={t('settings_clock_label')} value={clockFormat} onChange={setClockFormat} options={[['12h', '12h'], ['24h', '24h']]} />
-      </SettingsGroup>
-
-      <SettingsGroup title={t('settings_workout')}>
-        <NumberSetting label={t('settings_rest_label')} value={restSeconds} onChange={setRestSeconds} min={10} max={600} />
-        <NumberSetting label={t('settings_default_sets_label')} value={defaultSets} onChange={setDefaultSets} min={1} max={20} />
-        <NumberSetting label={t('settings_default_reps_label')} value={defaultReps} onChange={setDefaultReps} min={1} max={100} />
-        <WeightStepsSettings
-          t={t}
-          kg={{
-            values: weightStepsKg,
-            draft: newWeightKg,
-            onDraft: setNewWeightKg,
-            onChange: setWeightStepsKg,
-            lockedValues: lockedWeightSteps.kg
-          }}
-          lb={{
-            values: weightStepsLb,
-            draft: newWeightLb,
-            onDraft: setNewWeightLb,
-            onChange: setWeightStepsLb,
-            lockedValues: lockedWeightSteps.lb
-          }}
-          onConfirm={dialog.confirm}
-        />
-        <SwitchSetting label={t('settings_progressive_label')} checked={progressiveOverload} onChange={setProgressiveOverload} />
-        <div>
-          <label className="label">{t('settings_weekly_reset_label')}</label>
-          <select className="input" value={weeklyResetDay} onChange={(e) => setWeeklyResetDay(Number(e.target.value))}>
-            {[0,1,2,3,4,5,6].map((d) => (
-              <option key={d} value={d}>{t('days')[d]}</option>
-            ))}
-          </select>
-          <p className="mt-1 text-xs text-slate-500">{t('settings_weekly_reset_hint')}</p>
-        </div>
-      </SettingsGroup>
-
-      <SettingsGroup title={t('settings_timer_section')}>
-        <p className="mb-3 rounded-md bg-amber-50 p-3 text-sm text-amber-900">{t('settings_timer_note_combined')}</p>
-        <SwitchSetting label={t('settings_sound_rest_label')} desc={t('settings_sound_rest_label')} checked={soundRestDone} onChange={setSoundRestDone} />
-        <SwitchSetting label={t('settings_vibrate_rest_label')} checked={vibrateRestDone} onChange={setVibrateRestDone} />
-        <SwitchSetting label={t('settings_notify_rest_done_label')} checked={notifyRestDone} onChange={setNotifyRestDone} />
-        <SwitchSetting label={t('settings_countdown_label')} checked={countdown3s} onChange={setCountdown3s} />
-        <SwitchSetting label={t('settings_auto_next_label')} checked={autoNextSet} onChange={setAutoNextSet} />
-        <SwitchSetting label={t('settings_keep_awake_label')} checked={keepScreenAwake} onChange={setKeepScreenAwake} />
-      </SettingsGroup>
-
-      <SettingsGroup title={t('settings_notify_section')}>
-        {/* Master toggle */}
-        <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 p-3">
-          <div>
-            <p className="font-semibold">{t('settings_notify_master_label')}</p>
-            <p className="text-xs text-slate-500 mt-0.5">{t('settings_notify_master_desc')}</p>
-          </div>
-          <input type="checkbox" className="h-5 w-5 accent-orange-500" checked={notifyWorkout || notifyMissedWorkout || notifyUnfinishedWorkout || notifyWeighFrequency !== 'off' || notifyProgressPhotoFrequency !== 'off'}
-            onChange={async (e) => {
-              const value = e.target.checked;
-              if (value && 'Notification' in window && Notification.permission === 'default') {
-                await Notification.requestPermission();
-              }
-              setNotifyWorkout(value);
-              setNotifyMissedWorkout(value);
-              setNotifyUnfinishedWorkout(value);
-              if (!value) { setNotifyWeighFrequency('off'); setNotifyProgressPhotoFrequency('off'); }
-            }}
-          />
-        </div>
-
-        {/* Children — disabled when all notifications off */}
-        {(() => {
-          const anyOn = notifyWorkout || notifyMissedWorkout || notifyUnfinishedWorkout || notifyWeighFrequency !== 'off' || notifyProgressPhotoFrequency !== 'off';
-          return (
-            <div className={`mt-3 space-y-3 rounded-lg border border-slate-200 p-3 transition-opacity ${anyOn ? 'opacity-100' : 'opacity-40 pointer-events-none'}`}>
-
-              {/* Nhắc tập */}
-              <div className="rounded-md bg-slate-50 p-3">
-                <SwitchSetting
-                  label={t('settings_notify_workout_label')}
-                  checked={notifyWorkout}
-                  onChange={async (value) => {
-                    if (value && 'Notification' in window && Notification.permission === 'default') await Notification.requestPermission();
-                    setNotifyWorkout(value);
-                  }}
-                />
-                <div className="mt-2 pl-2">
-                  <TimeSetting label={t('settings_notify_workout_time_label')} value={notifyWorkoutTime} onChange={setNotifyWorkoutTime} disabled={!notifyWorkout} />
-                </div>
-              </div>
-
-              {/* Nhắc bỏ lỡ */}
-              <div className="rounded-md bg-slate-50 p-3">
-                <SwitchSetting label={t('settings_notify_missed_label')} checked={notifyMissedWorkout} onChange={setNotifyMissedWorkout} />
-                <div className="mt-2 pl-2">
-                  <TimeSetting label={t('settings_notify_missed_time_label')} value={notifyMissedWorkoutTime} onChange={setNotifyMissedWorkoutTime} disabled={!notifyMissedWorkout} />
-                </div>
-              </div>
-
-              {/* Nhắc chưa hoàn thành */}
-              <div className="rounded-md bg-slate-50 p-3">
-                <SwitchSetting label={t('settings_notify_unfinished_label')} checked={notifyUnfinishedWorkout} onChange={setNotifyUnfinishedWorkout} />
-                <div className="mt-2 pl-2">
-                  <NumberSetting label={t('settings_notify_unfinished_after_label')} value={notifyUnfinishedAfterMinutes} onChange={setNotifyUnfinishedAfterMinutes} min={15} max={720} disabled={!notifyUnfinishedWorkout} />
-                </div>
-              </div>
-
-              {/* Nhắc cân */}
-              <div className="rounded-md bg-slate-50 p-3">
-                <SettingsToggle label={t('settings_notify_weigh_label')} value={notifyWeighFrequency} onChange={setNotifyWeighFrequency} options={[['off', t('settings_notify_off')], ['daily', t('settings_notify_daily')], ['weekly', t('settings_notify_weekly')]]} />
-                <div className="mt-2 pl-2">
-                  <TimeSetting label={t('settings_notify_weigh_time_label')} value={notifyWeighTime} onChange={setNotifyWeighTime} disabled={notifyWeighFrequency === 'off'} />
-                </div>
-              </div>
-
-              {/* Nhắc ảnh tiến độ */}
-              <div className="rounded-md bg-slate-50 p-3">
-                <SettingsToggle label={t('settings_notify_progress_photo_label')} value={notifyProgressPhotoFrequency} onChange={setNotifyProgressPhotoFrequency} options={[['off', t('settings_notify_off')], ['weekly', t('settings_notify_weekly')], ['monthly', t('settings_notify_monthly')]]} />
-              </div>
-
-            </div>
-          );
-        })()}
-      </SettingsGroup>
-
-      <SettingsGroup title={t('settings_ui')}>
-        <label className="label mt-3">{t('settings_language')} — Language</label>
-        <select className="input" value={locale} onChange={(event) => setLocale(event.target.value)}>
-          {localeOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
-        <label className="label mt-3">{t('settings_timezone')}</label>
-        <select className="input" value={timezone} onChange={(event) => setTimezone(event.target.value)}>
-          {timezoneChoices.map((item) => <option key={item.name} value={item.name}>{item.label}</option>)}
-        </select>
-        <p className="mt-2 text-sm text-slate-600">{t('settings_preview')} {formatDateTime(new Date(), { timezone, locale, clock_format: clockFormat }, { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</p>
-      </SettingsGroup>
-
-      <SettingsGroup title={t('settings_admin')}>
-        <button type="button" className="primary text-center block w-full" onClick={() => downloadAuthed(`/api/export/excel?userId=${userId}`, 'gym-note.xlsx').catch(() => dialog.alert?.(t('settings_export_failed')))}>{t('settings_export_excel')}</button>
-        <div className="flex flex-wrap gap-2">
-          {(() => {
-            const scope = boot.activeUser.role === 'ADMIN' ? 'admin' : 'user';
-            const exportUrl = `/api/backup?userId=${userId}${scope === 'admin' ? '&scope=admin' : ''}`;
-            return (
-              <button type="button" className="ghost-btn flex-1 text-center" onClick={() => downloadAuthed(exportUrl, 'gym-note-backup.json').catch(() => dialog.alert?.(t('settings_export_failed')))}>{t('settings_export_data')}</button>
-            );
-          })()}
-          <label className={`flex-1 cursor-pointer text-center ${boot.activeUser.role === 'ADMIN' ? 'danger-btn' : 'ghost-btn'}`}>
-            {t('settings_import_data')}
-            <input className="hidden" type="file" accept="application/json,.json" onChange={(event) => {
-              const scope = boot.activeUser.role === 'ADMIN' ? 'admin' : 'user';
-              importBackup(event.target.files?.[0], scope);
-            }} />
-          </label>
-        </div>
-        <p className="mt-2 text-sm text-slate-600">{t('settings_data_note')}</p>
-      </SettingsGroup>
-
-      {settingsError && <p className="rounded-md bg-red-50 p-3 text-sm font-bold text-red-700">{settingsError}</p>}
-      <div className="h-20" />{/* spacer cho floating button */}
-
-      {/* Floating Save button */}
-      <button
-        onClick={saveAll}
-        className="fixed right-4 z-50 flex items-center gap-2 rounded-full px-5 py-3 font-bold text-white shadow-xl transition-all"
-        style={{
-          bottom: 'calc(5rem + env(safe-area-inset-bottom))',
-          background: dirtyCount > 0 ? 'linear-gradient(135deg,#2563eb,#7c3aed)' : '#94a3b8',
-          boxShadow: dirtyCount > 0 ? '0 4px 20px rgba(124,58,237,0.5)' : 'none',
-        }}
-      >
-        {t('settings_save')}
-        {dirtyCount > 0 && (
-          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white text-xs font-black text-indigo-600">
-            {dirtyCount}
-          </span>
-        )}
-      </button>
-      {boot.activeUser.role === 'ADMIN' && <div className="panel">
-        <h2 className="section-title">{t('settings_users')}</h2>
-        <button className="primary" onClick={addUser}>{t('settings_add_user')}</button>
-        <AdminUsers users={boot.users} adminId={userId} />
-      </div>}
-      <div className="rounded-2xl overflow-hidden" style={{background:'linear-gradient(135deg,#1e3a5f,#064e3b)'}}>
-        <div className="px-5 py-5 text-center">
-          <p className="text-base font-black text-white">☕ {t('donate_title')}</p>
-          <p className="mt-1 text-xs text-emerald-200/80">{t('donate_desc')}</p>
-          <div className="mt-4 flex gap-3">
-            <a href="https://ko-fi.com/leonbell" target="_blank" rel="noreferrer"
-              className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-white/15 py-2.5 text-sm font-bold text-white backdrop-blur transition hover:bg-white/25 active:scale-95">
-              ☕ Ko-fi
-            </a>
-            <a href="https://paypal.me/leonbell95" target="_blank" rel="noreferrer"
-              className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-white/15 py-2.5 text-sm font-bold text-white backdrop-blur transition hover:bg-white/25 active:scale-95">
-              💳 PayPal
-            </a>
-          </div>
-        </div>
-      </div>
-      <p className="pb-4 text-center text-xs text-slate-400">Gym Note {`v${__APP_VERSION__}`}</p>
-    </section>
-  );
-}
-
-function SettingsGroup({ title, children }) {
-  return (
-    <div className="panel">
-      <h2 className="section-title">{title}</h2>
-      <div className="space-y-3">{children}</div>
-    </div>
-  );
-}
-
-function SettingsToggle({ label, value, onChange, options }) {
-  return (
-    <div>
-      <label className="label">{label}</label>
-      <div className="settings-unit-toggle">
-        {options.map(([optionValue, text]) => (
-          <button key={optionValue} className={`unit-btn ${value === optionValue ? 'active' : ''}`} onClick={() => onChange(optionValue)}>{text}</button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function NumberSetting({ label, value, onChange, min, max, disabled = false }) {
-  return (
-    <div>
-      <label className="label">{label}</label>
-      <input className="input" type="number" min={min} max={max} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)} />
-    </div>
-  );
-}
 
 function WeightStepsSettings({ t, kg, lb, onConfirm }) {
   const resetKg = async () => {
@@ -11101,79 +8790,8 @@ function WeightStepsEditor({ title, unit, values, draft, onDraft, onChange, fall
   );
 }
 
-function TimeSetting({ label, value, onChange, disabled = false }) {
-  return (
-    <div>
-      <label className="label">{label}</label>
-      <input className="input" type="time" value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)} />
-    </div>
-  );
-}
 
-function SwitchSetting({ label, checked, onChange }) {
-  return (
-    <label className="flex items-center justify-between gap-3 rounded-md bg-slate-50 p-3 font-semibold">
-      <span>{label}</span>
-      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
-    </label>
-  );
-}
 
-function AdminUsers({ users, adminId }) {
-  const t = useLang();
-  const dialog = useAppDialog();
-  const [drafts, setDrafts] = useState(() => Object.fromEntries(users.map((user) => [user.id, { name: user.name, password: '' }])));
-
-  const save = async (targetId) => {
-    const draft = drafts[targetId];
-    const body = { userId: adminId, name: draft.name };
-    if (draft.password.trim()) {
-      body.password = draft.password.trim();
-      if (targetId === adminId) {
-        const current = await dialog.prompt(t('settings_current_password'));
-        if (!current) return;
-        body.currentPassword = current;
-      }
-    }
-    const updatedUser = await api(`/api/users/${targetId}`, { method: 'PATCH', body: JSON.stringify(body) });
-    if (updatedUser?.token) setAuthToken(updatedUser.token, Boolean(localStorage.getItem('familyGymUser')));
-    location.reload();
-  };
-  const remove = async (targetId) => {
-    if (!(await dialog.confirm(t('settings_confirm_delete_user')))) return;
-    await api(`/api/users/${targetId}`, { method: 'DELETE', body: JSON.stringify({ userId: adminId }) });
-    location.reload();
-  };
-
-  return (
-    <div className="mt-4 space-y-3">
-      {users.map((user) => (
-        <div key={user.id} className="rounded-lg bg-slate-50 p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <strong>{user.username}</strong>
-            <span className="rounded-full bg-teal-100 px-2 py-1 text-xs text-teal-950">{user.role}</span>
-          </div>
-          <input
-            className="input"
-            value={drafts[user.id]?.name || ''}
-            onChange={(event) => setDrafts((old) => ({ ...old, [user.id]: { ...(old[user.id] || {}), name: event.target.value } }))}
-          />
-          <input
-            className="input mt-2"
-            type="password"
-            placeholder={t('settings_new_password_placeholder')}
-            value={drafts[user.id]?.password || ''}
-            onChange={(event) => setDrafts((old) => ({ ...old, [user.id]: { ...(old[user.id] || {}), password: event.target.value } }))}
-          />
-          <div className="mt-2 grid grid-cols-2 gap-2">
-            <button className="primary" onClick={() => save(user.id)}>{t('settings_save_user')}</button>
-            <button className="danger-btn" disabled={user.id === adminId} onClick={() => remove(user.id)}>{t('delete')}</button>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 function Chip({ active, children, onClick }) {
   return <button onClick={onClick} className={`chip ${active ? 'active' : ''}`}>{children}</button>;
@@ -11190,3 +8808,13 @@ initDataStorage().catch(() => {}).finally(() => {
   </ServerStatusProvider>
 );
 });
+
+// Dùng chung cho các màn hình trong src/upgrade
+export {
+  api, useLang, useAppDialog, readApiCache, useGymStore, applyOfflineGroupMutations, syncPendingBeforeCatalogLoad,
+  useLiveSync, applyOfflineQueueToCachedApi, formatDate, formatDateTime, parseServerDate, localIsoDate,
+  fetchHistoryDetail, stableColorForName, getMuscleNames, BodyCompositionScanModal, BodyCompositionReportPage,
+  describePrimarySetByTemplate, avatarContent, localeOptions, timezoneSelectOptions, downloadAuthed, setAuthToken,
+  cmToFeetInches, feetInchesToCm, getOfflineQueue, WeightStepsSettings, parseWeightSteps, normalizeWeightSteps,
+  defaultKgOptions, defaultLbOptions, nearestOption, displayWeight
+};

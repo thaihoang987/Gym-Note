@@ -125,6 +125,13 @@ Server logs are written to:
 
 This repo also includes `unraid-template.xml` for Community Applications/manual template use.
 
+## Reminders, members and automatic backups
+
+- Push reminders need an HTTPS address (on iPhone also add the app to the Home Screen, iOS 16.4+). Without HTTPS the reminder switches are hidden.
+- Admins invite members from Settings, Members. The invite link lets the new person set their own password.
+- The server backs up its data every night into `data/backups` (7 daily and 4 weekly copies).
+- The 3D muscle model is Écorché (CC BY-SA 4.0), based on BodyParts3D and Z-Anatomy. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Backup and restore
 
 Gym Note has two JSON backup modes:
