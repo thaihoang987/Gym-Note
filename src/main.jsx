@@ -6415,14 +6415,17 @@ function SortableRoutineGroupRow({ group, onRemove, onUpdate }) {
       className={`superset-builder-row ${isDragging ? 'dragging' : ''} ${group.isSuperset ? 'active' : ''}`}
       style={{ transform: CSS.Transform.toString(transform), transition }}
     >
-      <div className="flex items-start gap-3">
-        <button className="drag-handle" type="button" title={t('builder_drag_title')} {...attributes} {...listeners}><GripVertical size={18} /></button>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <strong className="text-sm text-slate-950">{group.isSuperset ? `${t('superset_label')} · ${group.name}` : group.name}</strong>
+      <div className="flex items-center gap-2">
+        <button className="drag-handle shrink-0" type="button" title={t('builder_drag_title')} {...attributes} {...listeners}><GripVertical size={18} /></button>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <strong className="min-w-0 break-words text-sm text-slate-950">{group.isSuperset ? `${t('superset_label')} · ${group.name}` : group.name}</strong>
             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-black text-slate-600">{t('superset_exercise_count', group.exercises?.length || 0)}</span>
             {group.isSuperset && <span className="rounded-full bg-orange-100 px-2 py-0.5 text-[11px] font-black text-orange-700">{group.supersetRounds || 1} {t('superset_rounds')}</span>}
-          </div>
+        </div>
+        {/* Chỉ để icon: nút có chữ chiếm nửa màn hình điện thoại và bóp tên bài thành một cột */}
+        <button type="button" className="small-danger shrink-0" title={t('builder_remove_from_routine')} aria-label={t('builder_remove_from_routine')} onClick={() => onRemove(group.id)}><Trash2 size={16} /></button>
+      </div>
+      <div>
           <div className="mt-2 flex flex-wrap gap-1.5">
             {(group.exercises || []).slice(0, 5).map((exercise) => (
               <span key={exercise.id} className="rounded-md bg-white px-2 py-1 text-xs font-semibold text-slate-600 ring-1 ring-slate-200">{exercise.name}</span>
@@ -6451,8 +6454,6 @@ function SortableRoutineGroupRow({ group, onRemove, onUpdate }) {
               />
             </label>
           </div>
-        </div>
-        <button className="small-danger" onClick={() => onRemove(group.id)}><Trash2 size={16} /> {t('builder_remove_from_routine')}</button>
       </div>
     </div>
   );
