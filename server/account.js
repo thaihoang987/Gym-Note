@@ -50,7 +50,9 @@ export function installAccountRoutes(app, ctx) {
 
   // Thùng rác: quá 30 ngày mới xoá hẳn
   function purgeTrash() {
-    db.prepare(`DELETE FROM users WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now', '-${TRASH_DAYS} days')`).run();
+    const gone = db.prepare(`DELETE FROM users WHERE deleted_at IS NOT NULL AND deleted_at < datetime('now', '-${TRASH_DAYS} days') RETURNING id`).all();
+    // Bản sao lưu riêng của người đã xoá hẳn cũng đi theo
+    for (const { id } of gone) fs.rmSync(path.join(dataDir, 'backups', `member-${id}.json`), { force: true });
   }
   purgeTrash();
   setInterval(purgeTrash, 6 * 60 * 60 * 1000).unref();

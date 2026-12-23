@@ -36,7 +36,7 @@ export class DataStorage {
   }
 
   lsGet(key) { try { return this.ls ? this.ls.getItem(key) : null; } catch { return null; } }
-  lsSet(key, value) { try { this.ls?.setItem(key, value); } catch {} }
+  lsSet(key, value) { try { this.ls?.setItem(key, value); return true; } catch { return false; } }
   lsRemove(key) { try { this.ls?.removeItem(key); } catch {} }
   lsKeys() {
     const out = [];
@@ -116,8 +116,13 @@ export class DataStorage {
   setItem(key, value) {
     const text = String(value);
     this.map.set(key, text);
-    if (key.startsWith(OUTBOX_PREFIX)) this.lsSet(key, text);
+    const mirrored = !key.startsWith(OUTBOX_PREFIX) || this.lsSet(key, text);
     this.markDirty(key, text);
+    if (!mirrored && this.db) {
+      // localStorage đầy: bản cũ còn nằm đó sẽ đè hàng đợi mới ở lần mở sau, nên bỏ nó và ghi IndexedDB ngay
+      this.lsRemove(key);
+      this.flush();
+    }
   }
 
   removeItem(key) {

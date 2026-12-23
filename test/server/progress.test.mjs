@@ -136,3 +136,14 @@ test('offline-sets returns the last session for every exercise in the groups', a
   const data = (await call('GET', '/api/offline-sets')).data;
   assert.ok(data.bench.previous.length >= 1);
 });
+
+test('warm-up sets stay out of the charts, sets keep their order, weights must be numbers', async () => {
+  const id = past(3, [['0017', 20, 10], ['bench', 40, 10], ['bench', 60, 5]]);
+  db.prepare("UPDATE workout_logs SET set_type = 'warmup' WHERE session_id = ? AND weight_kg = 40").run(id);
+  const { exerciseRows } = (await call('GET', '/api/analytics')).data;
+  const volume = (rows) => rows.filter((r) => (r.exercise_id ?? r.exerciseId) === 'bench').map((r) => r.volume);
+  assert.ok(volume(exerciseRows).includes(300), JSON.stringify(exerciseRows));
+  const detail = (await call('GET', `/api/sessions/${id}/detail`)).data;
+  assert.ok(JSON.stringify(detail).indexOf('0017') < JSON.stringify(detail).indexOf('bench'));
+  for (const weight of ['abc', -1, 0]) assert.equal((await call('POST', '/api/body-weight', { weight, unit: 'kg' })).status, 400);
+});

@@ -42,6 +42,22 @@ describe('DataStorage', () => {
     expect(rows.map((r) => r.opId)).toEqual(['op-1', 'op-2']);
   });
 
+  it('keeps the newest outbox when localStorage is full', async () => {
+    const key = `${OUTBOX_PREFIX}7`;
+    const ops = (n) => JSON.stringify(Array.from({ length: n }, (_, i) => ({ opId: `op-${i}`, type: 'log' })));
+    const a = make();
+    await a.init();
+    a.setItem(key, ops(1));
+    await a.flush();
+    ls.setItem = () => { throw new Error('QuotaExceededError'); };
+    a.setItem(key, ops(5));
+    expect(a.getItem(key)).toBe(ops(5));
+    await a.flush();
+    const b = make();
+    await b.init();
+    expect(JSON.parse(b.getItem(key))).toHaveLength(5);
+  });
+
   it('restores the outbox from IndexedDB when localStorage was evicted', async () => {
     const a = make();
     await a.init();

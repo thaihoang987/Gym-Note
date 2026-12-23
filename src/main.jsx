@@ -4046,7 +4046,7 @@ function BodyCompositionScanModal({ userId, onClose, onSaved }) {
       <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-slate-200 p-4">
           <h3 className="font-black text-slate-950">{t('bodycomp_scan_title')}</h3>
-          <button className="icon-btn" onClick={onClose}><X /></button>
+          <button className="icon-btn" aria-label={t('close')} onClick={onClose}><X /></button>
         </div>
         {step === 'pick' && (
           <div className="space-y-3 p-4">
@@ -5264,7 +5264,7 @@ function Builder({ userId, boot, onStart, onChanged }) {
         <h2 className="section-title">{t('builder_groups_title')}</h2>
         <div className="flex gap-2">
           <input className="input" value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder={t('builder_group_placeholder')} />
-          <button className="icon-btn" onClick={createGroup}><Plus /></button>
+          <button className="icon-btn" aria-label={t('builder_group_add')} onClick={createGroup}><Plus /></button>
         </div>
       </div>
 
@@ -5285,8 +5285,8 @@ function Builder({ userId, boot, onStart, onChanged }) {
                   <div className="space-y-2">
                     <div className="flex items-center gap-2">
                       <input className="input flex-1 py-1 text-sm" autoFocus value={editingGroupName} onChange={(e) => setEditingGroupName(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') saveEditGroup(group.id); if (e.key === 'Escape') setEditingGroupId(null); }} placeholder={t('builder_rename_placeholder')} />
-                      <button className="small-action shrink-0" onClick={() => saveEditGroup(group.id)}><Check size={15} /></button>
-                      <button className="icon-btn shrink-0" onClick={() => setEditingGroupId(null)}><X size={15} /></button>
+                      <button className="small-action shrink-0" aria-label={t('save')} onClick={() => saveEditGroup(group.id)}><Check size={15} /></button>
+                      <button className="icon-btn shrink-0" aria-label={t('cancel')} onClick={() => setEditingGroupId(null)}><X size={15} /></button>
                     </div>
                     <div className="flex items-center gap-3 rounded-lg bg-slate-50 px-3 py-2">
                       <label className="flex items-center gap-2 cursor-pointer">
@@ -5434,8 +5434,8 @@ function Builder({ userId, boot, onStart, onChanged }) {
                     {editingRoutineId === routine.id ? (
                       <div className="flex items-center gap-2">
                         <input className="input flex-1 py-1 text-sm" autoFocus value={editingRoutineName} onChange={(e) => setEditingRoutineName(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') saveEditRoutine(routine.id); if (e.key === 'Escape') setEditingRoutineId(null); }} placeholder={t('builder_rename_placeholder')} />
-                        <button className="small-action shrink-0" onClick={() => saveEditRoutine(routine.id)}><Check size={15} /></button>
-                        <button className="icon-btn shrink-0" onClick={() => setEditingRoutineId(null)}><X size={15} /></button>
+                        <button className="small-action shrink-0" aria-label={t('save')} onClick={() => saveEditRoutine(routine.id)}><Check size={15} /></button>
+                        <button className="icon-btn shrink-0" aria-label={t('cancel')} onClick={() => setEditingRoutineId(null)}><X size={15} /></button>
                       </div>
                     ) : (
                       <>
@@ -8089,7 +8089,7 @@ function BodyCompositionReportPage({ userId, settings, logs, index, onNavigate, 
     <div className="fixed inset-0 z-[10000] overflow-y-auto bg-[#12151a]" onTouchStart={handleReportTouchStart} onTouchEnd={handleReportTouchEnd}>
       <div className="mx-auto min-h-screen w-full max-w-md px-4 pb-10 pt-5 text-white">
         <div className="mb-4 flex items-center justify-between">
-          <button className="icon-btn text-white" onClick={onClose}><X /></button>
+          <button className="icon-btn text-white" aria-label={t('close')} onClick={onClose}><X /></button>
           <h3 className="font-bold text-slate-200">{t('bodycomp_report_title')}</h3>
           <button className="icon-btn text-white" title={t('bodycomp_report_delete')} onClick={handleDelete}><Trash2 size={18} /></button>
         </div>

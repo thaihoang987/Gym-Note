@@ -2324,7 +2324,7 @@ app.get('/api/sessions/:id/detail', (req, res) => {
     JOIN exercises e ON e.id = wl.exercise_id
     LEFT JOIN exercise_notes en ON en.user_id = wl.user_id AND en.exercise_id = wl.exercise_id
     WHERE wl.session_id = ? AND wl.user_id = ?
-    ORDER BY wl.completed_at, wl.exercise_id, wl.set_index
+    ORDER BY wl.completed_at, wl.id
   `, [sessionId, userId]);
 
   const byExercise = new Map();
@@ -2925,7 +2925,7 @@ app.get('/api/analytics', (req, res) => {
       SUM(l.reps) AS reps
     FROM workout_logs l
     JOIN exercises e ON e.id = l.exercise_id
-    WHERE l.user_id = ?
+    WHERE l.user_id = ? AND l.set_type <> 'warmup'
     GROUP BY l.exercise_id, date(l.completed_at, 'localtime')
     ORDER BY day ASC, e.name ASC
   `, [userId]).map(({ min_weight: minWeight, ...row }) => (assistedSet.has(row.exercise_id)
@@ -2992,9 +2992,15 @@ app.get('/api/body-weight/recent', (req, res) => {
   res.json(all('SELECT * FROM body_weight_logs WHERE user_id = ? ORDER BY logged_at DESC', [userId]));
 });
 
+function checkBodyWeight({ weight, unit }) {
+  const value = Number(weight);
+  if (!Number.isFinite(value) || value <= 0 || value > 1500 || !['kg', 'lb'].includes(unit)) throw Object.assign(new Error('Cân nặng không hợp lệ'), { status: 400 });
+}
+
 app.post('/api/body-weight', (req, res) => {
   const userId = getUserId(req);
   requireBody(['weight', 'unit'], req.body);
+  checkBodyWeight(req.body);
   if (reuseByClientId(req, res, 'bodyweight', 'body_weight_logs', userId)) return;
   const result = db.prepare('INSERT INTO body_weight_logs (user_id, weight, unit, logged_at) VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))').run(userId, Number(req.body.weight), req.body.unit, clientTime(req.body.loggedAt));
   if (clientIdOf(req)) clientRefs.remember(userId, clientIdOf(req), 'bodyweight', result.lastInsertRowid);
@@ -3007,6 +3013,7 @@ app.post('/api/body-weight', (req, res) => {
 app.patch('/api/body-weight/:id', (req, res) => {
   const userId = getUserId(req);
   requireBody(['weight', 'unit'], req.body);
+  checkBodyWeight(req.body);
   const result = db.prepare('UPDATE body_weight_logs SET weight = ?, unit = ? WHERE id = ? AND user_id = ?')
     .run(Number(req.body.weight), req.body.unit, Number(req.params.id), userId);
   if (result.changes === 0) {
