@@ -54,6 +54,7 @@ import { dataStore, initDataStorage } from './data/dataStore.js';
 import { deriveSyncState, discardEntry, discardFailedEntries, entryLabelKey, exportOutboxJson, retryFailedEntries } from './data/syncState.js';
 import { BODY_HIGHLIGHTER_PATHS } from './bodyHighlighterPaths.js';
 import HomePage from './upgrade/Home.jsx';
+import { PartEditor, PartTags } from './upgrade/Parts.jsx';
 import Settings2 from './upgrade/Settings.jsx';
 import { Conclusion, WeekBody, ExerciseHistory, CompareScans } from './upgrade/Stats.jsx';
 import { InvitePage } from './upgrade/Members.jsx';
@@ -4636,6 +4637,7 @@ function ExerciseLibrary({ userId, settings }) {
           {selectedExercise.secondaryMuscles?.length > 0 && (
             <p className="mt-1 text-sm text-slate-600">{t('lib_detail_secondary')} {selectedExercise.secondaryMuscles.join(', ')}</p>
           )}
+          <PartEditor key={selectedExercise.id} exercise={selectedExercise} settings={settings} />
           <ExerciseInstructions exercise={selectedExercise} settings={settings} />
           <select onChange={(e) => handleAddToGroupSelect(e, selectedExercise.id)} className="input mt-4 py-2 text-sm">
             <option value="">{t('lib_add_to_group_option')}</option>
@@ -4691,6 +4693,7 @@ function ExerciseLibrary({ userId, settings }) {
             <button type="button" className="lib-name" onClick={() => setSelectedExercise(exercise)}>
               <strong>{exerciseDisplayName(exercise, settings)}</strong>
               <small>{exercise.target} · {exercise.equipment}</small>
+              <PartTags exercise={exercise} settings={settings} />
               {exercise.isCustom && <em>{t('lib_custom_badge')}</em>}
             </button>
             <select aria-label={t('lib_add_to_group_option')} onChange={(e) => handleAddToGroupSelect(e, exercise.id)} className="input lib-add">
@@ -5861,6 +5864,8 @@ function ProgressRulePanel({ exercise, plan, enabled, unit, targetReps, rangeMin
 }
 
 const SET_TYPES = ['working', 'warmup', 'drop', 'failure'];
+// Máy chủ lưu set thường là 'normal', giao diện gọi là 'working'
+const setTypeOf = (value) => (SET_TYPES.includes(value) ? value : 'working');
 
 function WorkoutLogger({ userId, workout, settings, onClose }) {
   const t = useLang();
@@ -6158,12 +6163,12 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
           manualLb,
           reps: templateHasReps(nextTemplate) ? (plan.advance && !warmup ? (rangeMin > 0 && rangeMin < repGoal ? rangeMin : repGoal) : (previous?.reps ?? lastCurrent?.reps ?? defaultReps)) : 0,
           metrics: { ...(previous?.metrics || {}), ...(lastCurrent?.metrics || {}) },
-          setType: previous?.set_type || 'working',
+          setType: setTypeOf(previous?.set_type),
           done: false
         };
       };
       if (current.length) {
-        const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, setType: row.set_type || 'working', done: true }));
+        const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, setType: setTypeOf(row.set_type), done: true }));
         const total = Math.max(target, doneSets.length);
         const drafts = Array.from({ length: Math.max(0, total - doneSets.length) }, (_, offset) => buildDraftSet(doneSets.length + offset + 1));
         setSets([...doneSets, ...drafts]);
@@ -6352,7 +6357,7 @@ function WorkoutLogger({ userId, workout, settings, onClose }) {
     setManualUnit(unit);
     const current = payload.current || [];
     const manualSetMap = new Map((payload.manualSets || []).map((row) => [row.setIndex, row]));
-    const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, weightUnit: row.weight_unit || 'kg', manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, setType: row.set_type || 'working', done: true }));
+    const doneSets = current.map((row) => ({ id: row.id, setIndex: row.set_index, weightKg: row.weight_kg, weightUnit: row.weight_unit || 'kg', manualKg: row.weight_kg, manualLb: Number(kgToLb(row.weight_kg).toFixed(1)), reps: row.reps, metrics: row.metrics || {}, setType: setTypeOf(row.set_type), done: true }));
     const lastMetricSource = [...doneSets].reverse().find((set) => set.metrics?.duration_unit || set.metrics?.distance_unit)?.metrics || {};
     const savedDurationUnit = ['sec', 'min'].includes(payload.defaultDurationUnit) ? payload.defaultDurationUnit : null;
     const savedDistanceUnit = ['km', 'mile', 'm'].includes(payload.defaultDistanceUnit) ? payload.defaultDistanceUnit : null;

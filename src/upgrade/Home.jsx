@@ -8,6 +8,8 @@ import {
 } from '../main.jsx';
 import { addMuscleScore } from '../muscleMapping.js';
 import { ExerciseImage, Sheet, showToast, NavRow } from './common.jsx';
+import { mainParts, partId, partName } from './parts.js';
+import { PlanPreview, missingParts, useParts } from './Parts.jsx';
 import SessionEditor from './SessionEditor.jsx';
 import Finish from './Finish.jsx';
 
@@ -176,7 +178,7 @@ export default function Home({ userId, onStart, refresh, settings, onChanged, on
         <div className="panel">
           <h2 className="section-title">{t('u_other_groups')}</h2>
           <div className="space-y-3">
-            {plans.map((plan) => <PlanCard key={`${plan.kind}-${plan.id}`} plan={plan} onStart={start} />)}
+            {plans.map((plan) => <PlanCard key={`${plan.kind}-${plan.id}`} plan={plan} settings={settings} onStart={start} />)}
           </div>
         </div>
       )}
@@ -185,7 +187,7 @@ export default function Home({ userId, onStart, refresh, settings, onChanged, on
 
       <Calendar data={data} history={history} onDay={setDaySheet} onStats={() => onNavigate('analytics')} />
 
-      <Week data={data} settings={settings} onStats={() => onNavigate('analytics')} />
+      <Week data={data} settings={settings} userId={userId} onStats={() => onNavigate('analytics')} />
 
       <div className="panel">
         <div className="flex items-center justify-between gap-2">
@@ -234,7 +236,7 @@ export default function Home({ userId, onStart, refresh, settings, onChanged, on
   );
 }
 
-function PlanCard({ plan, onStart }) {
+function PlanCard({ plan, settings, onStart }) {
   const t = useLang();
   const [open, setOpen] = useState(false);
   return (
@@ -252,6 +254,7 @@ function PlanCard({ plan, onStart }) {
       {open && (
         <Sheet title={plan.name} onClose={() => setOpen(false)}
           footer={<button type="button" className="primary w-full" onClick={() => { setOpen(false); onStart(plan); }}>{t('u_start')}</button>}>
+          <PlanPreview exercises={plan.exercises} settings={settings} />
           <div className="ugrid">
             {plan.exercises.map((ex, i) => (
               <button type="button" key={`${ex.id}-${i}`} className="utile" onClick={() => { setOpen(false); onStart(plan, i, 'exercise'); }}>
@@ -413,10 +416,14 @@ function Calendar({ data, history, onDay, onStats }) {
   );
 }
 
-function Week({ data, settings, onStats }) {
+function Week({ data, settings, userId, onStats }) {
   const t = useLang();
   const [muscle, setMuscle] = useState(null);
+  const [partPick, setPartPick] = useState('');
+  const { overrides } = useParts();
   const week = data?.last7;
+  // Phần cơ chính chưa có bài nào vào trong 7 ngày
+  const missing = useMemo(() => missingParts(['chest', 'deltoids', 'triceps'], week?.exercises || [], overrides), [week, overrides]);
   const names = getMuscleNames(settings);
   const weakest = useMemo(() => {
     const scores = new Map();
@@ -449,7 +456,14 @@ function Week({ data, settings, onStats }) {
       {weakest && week.current?.sessions > 0 && (
         <NavRow title={t('u_weakest', names[weakest] || weakest)} onClick={() => setMuscle(weakest)} />
       )}
-      {muscle && <MuscleExercises muscle={muscle} title={names[muscle] || muscle} onClose={() => setMuscle(null)} />}
+      {week.current?.sessions > 0 && missing.length > 0 && (
+        <div className="part-missing">
+          <span>{t('u_part_week')}</span>
+          <div className="part-chips">{missing.map((id) => <button type="button" key={id} onClick={() => setPartPick(id)}>{partName(id, settings)}</button>)}</div>
+        </div>
+      )}
+      {muscle && <MuscleExercises muscle={muscle} userId={userId} title={names[muscle] || muscle} onClose={() => setMuscle(null)} />}
+      {partPick && <MuscleExercises muscle={partPick.split('.')[0]} part={partPick.split('.')[1]} userId={userId} title={partName(partPick, settings)} onClose={() => setPartPick('')} />}
     </div>
   );
 }
@@ -460,24 +474,58 @@ const MUSCLE_TARGETS = {
   'lower-back': 'spine', adductors: 'adductors', obliques: 'serratus anterior'
 };
 
-export function MuscleExercises({ muscle, title, onClose }) {
+export function MuscleExercises({ muscle, part, title, userId, settings, onClose }) {
   const t = useLang();
   const [items, setItems] = useState(null);
+  const [groups, setGroups] = useState([]);
+  const [added, setAdded] = useState({});
   const [playing, setPlaying] = useState(null);
+  const { overrides, last, loaded } = useParts();
   useEffect(() => {
-    api(`/api/exercises?target=${encodeURIComponent(MUSCLE_TARGETS[muscle] || muscle)}`)
-      .then((p) => setItems(Array.isArray(p) ? p.slice(0, 40) : []))
+    if (!loaded) return;
+    const id = part ? partId(muscle, part) : '';
+    // Một phần cơ có thể được tập bởi bài thuộc nhóm khác (ví dụ xà kép của tay sau vào ngực dưới): lọc trên cả kho
+    api(part ? '/api/exercises' : `/api/exercises?target=${encodeURIComponent(MUSCLE_TARGETS[muscle] || muscle)}`)
+      .then((list) => {
+        const found = (Array.isArray(list) ? list : []).filter((ex) => !id || mainParts(ex, overrides[ex.id]).includes(id));
+        const when = (ex) => String(last[ex.id]?.at || '');
+        setItems(found.sort((a, b) => when(b).localeCompare(when(a))).slice(0, 60));
+      })
       .catch(() => setItems([]));
-  }, [muscle]);
+  }, [muscle, part, loaded, overrides]);
+  useEffect(() => { if (userId) api(`/api/groups?userId=${userId}`).then((g) => setGroups(Array.isArray(g) ? g : [])).catch(() => {}); }, [userId]);
+  const add = async (exerciseId, groupId) => {
+    if (!groupId) return;
+    await api(`/api/groups/${groupId}/exercises`, { method: 'POST', body: JSON.stringify({ userId, exerciseId }) });
+    setAdded((old) => ({ ...old, [exerciseId]: true }));
+    api(`/api/groups?userId=${userId}`).then((g) => setGroups(Array.isArray(g) ? g : [])).catch(() => {});
+  };
+  const lastText = (ex) => {
+    const row = last[ex.id];
+    if (!row) return '';
+    const unit = row.unit === 'lb' ? 'lb' : 'kg';
+    const weight = Math.round((unit === 'lb' ? row.weightKg * 2.2046226218 : row.weightKg) * 10) / 10;
+    return t('u_part_last', weight ? `${weight} ${unit} × ${row.reps}` : `${row.reps} reps`);
+  };
   return (
     <Sheet title={title} onClose={onClose} full>
-      <p className="text-sm text-slate-600 mb-2">{t('u_tap_to_play')}</p>
+      <p className="text-sm text-slate-600 mb-2">{t(part ? 'u_part_note' : 'u_tap_to_play')}</p>
       {!items && <p>{t('loading')}</p>}
+      {items && !items.length && <p>{t('u_part_empty')}</p>}
       <div className="ugrid">
         {items?.map((ex) => (
-          <button type="button" key={ex.id} className="utile" onClick={() => setPlaying(playing === ex.id ? null : ex.id)}>
-            <ExerciseImage exercise={ex} forcePlay={playing === ex.id} showName /><span>{ex.name}</span>
-          </button>
+          <div key={ex.id} className="part-item">
+            <button type="button" className="utile w-full" onClick={() => setPlaying(playing === ex.id ? null : ex.id)}>
+              <ExerciseImage exercise={ex} forcePlay={playing === ex.id} showName /><span>{ex.name}</span>
+            </button>
+            {lastText(ex) && <small>{lastText(ex)}</small>}
+            {userId && groups.length > 0 && (
+              <select className="input lib-add" aria-label={t('lib_add_to_group_option')} value="" onChange={(e) => add(ex.id, e.target.value)}>
+                <option value="">{added[ex.id] ? t('u_part_added') : t('lib_add_to_group_option')}</option>
+                {groups.filter((g) => !(g.exercises || []).some((x) => x.id === ex.id)).map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+              </select>
+            )}
+          </div>
         ))}
       </div>
     </Sheet>

@@ -1,46 +1,36 @@
 // Hình người "Nhóm cơ 7 ngày": bản phẳng (SVG, nam và nữ) và bản 3D (three.js, chỉ tải khi bấm).
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useLang, getMuscleNames } from '../main.jsx';
-import { addMuscleScore } from '../muscleMapping.js';
+import { PARTS, muscleSets, partId, partName } from './parts.js';
+import { splitFigure } from './flatParts.js';
+import { useParts } from './Parts.jsx';
 import { ExerciseImage, reducedMotion } from './common.jsx';
 import { MuscleExercises } from './Home.jsx';
 
 const GREY = '#c3c9d3';
+const PICKED = '#14b8a6';
 const LEVELS = ['#ffe45c', '#ffb21f', '#ff7a1a', '#ff453a', '#ff2d55'];
 const levelColor = (v) => (v <= 0 ? null : LEVELS[v < 0.22 ? 0 : v < 0.45 ? 1 : v < 0.68 ? 2 : v < 0.86 ? 3 : 4]);
-// Nhóm nhỏ gộp vào vùng có trên hình
-const PARENT = {
-  'upper-chest': 'chest', 'lower-chest': 'chest', 'inner-quad': 'quadriceps', 'outer-quad': 'quadriceps',
-  'front-deltoid': 'deltoids', 'rear-deltoid': 'deltoids', 'upper-trapezius': 'trapezius', 'lower-trapezius': 'trapezius',
-  rhomboids: 'upper-back', 'rotator-cuff': 'upper-back', serratus: 'obliques', 'upper-abs': 'abs', 'lower-abs': 'abs'
-};
 const MUSCLES = ['chest', 'upper-back', 'lower-back', 'trapezius', 'deltoids', 'biceps', 'triceps', 'forearm', 'abs', 'obliques', 'gluteal', 'quadriceps', 'hamstring', 'adductors', 'calves', 'tibialis', 'neck'];
 
-export function muscleSets(exercises = []) {
-  const sets = {};
-  const names = {};
-  for (const ex of exercises) {
-    const scores = new Map();
-    const add = (source, factor) => {
-      const found = new Map();
-      addMuscleScore(found, source, 1);
-      for (const slug of found.keys()) {
-        const key = PARENT[slug] || slug;
-        scores.set(key, Math.max(scores.get(key) || 0, factor));
-      }
-    };
-    add(ex.target, 1);
-    add(ex.muscleGroup, 0.5);
-    for (const secondary of ex.secondaryMuscles || []) add(secondary, 0.5);
-    for (const [slug, factor] of scores) {
-      sets[slug] = (sets[slug] || 0) + Number(ex.sets || 0) * factor;
-      (names[slug] ||= []).push(ex);
-    }
-  }
-  return { sets, names };
-}
+// Tên khối cơ trong mô hình 3D -> phần cơ
+const MODEL_PARTS = {
+  chest: [[/^Clavicular/, 'upper'], [/^Sternocostal/, 'mid'], [/^Abdominal/, 'lower']],
+  deltoids: [[/^Clavicular/, 'front'], [/^Acromial/, 'side'], [/^Spinal/, 'rear']],
+  trapezius: [[/^Descending/, 'up'], [/^Transverse/, 'mid'], [/^Ascending/, 'low']],
+  triceps: [[/^Long/, 'long'], [/^Lateral/, 'lateral'], [/^Medial/, 'medial']],
+  gluteal: [[/gluteus maximus/i, 'max'], [/gluteus (medius|minimus)/i, 'med']]
+};
+const modelPart = (name, slug) => MODEL_PARTS[slug]?.find(([test]) => test.test(name))?.[1] || '';
 
-export default function BodyFigure({ exercises, gender, settings }) {
+// Mức tô của một nhóm hoặc một phần cơ. Nhóm không bài nào rõ phần thì tô cả nhóm như nhau.
+export function heatValue(data, slug, part) {
+  if (part && PARTS[slug]?.some((p) => data.parts[partId(slug, p)])) return data.parts[partId(slug, part)] || 0;
+  return data.sets[slug] || 0;
+}
+const dimmed = (picked, slug, part) => Boolean(picked) && picked !== slug && picked !== `${slug}.${part}`;
+
+export default function BodyFigure({ exercises, gender, settings, userId }) {
   const t = useLang();
   const names = getMuscleNames(settings);
   const female = gender === 'female';
@@ -48,10 +38,18 @@ export default function BodyFigure({ exercises, gender, settings }) {
   const [picked, setPicked] = useState('');
   const [note, setNote] = useState('');
   const [browse, setBrowse] = useState('');
-  const data = useMemo(() => muscleSets(exercises), [exercises]);
+  const { overrides } = useParts();
+  const data = useMemo(() => muscleSets(exercises, overrides), [exercises, overrides]);
   const max = Math.max(1, ...Object.values(data.sets));
-  const colorOf = (slug) => levelColor((data.sets[slug] || 0) / max);
-  const pick = (slug) => setPicked((old) => (old === slug || !MUSCLES.includes(slug) ? '' : slug));
+  // Phần đang chọn mà chưa tập vẫn phải thấy nó nằm đâu
+  const colorOf = (slug, part) => levelColor(heatValue(data, slug, part) / max) || (part && picked === `${slug}.${part}` ? PICKED : null);
+  const pick = (slug, part) => {
+    const id = part && PARTS[slug] ? partId(slug, part) : slug;
+    setPicked((old) => (old === id || !MUSCLES.includes(slug) ? '' : id));
+  };
+  const [muscle, part] = picked.split('.');
+  const pickedName = part ? partName(picked, settings) : names[muscle] || muscle;
+  const pickedSets = part ? data.parts[picked] : data.sets[muscle];
   const change = (next) => { setNote(''); setMode(next); localStorage.setItem('gymbody', next); };
   const fallback = (message) => { setMode('2d'); setNote(message); };
   const count = (slug) => Math.round(data.sets[slug] || 0);
@@ -76,59 +74,90 @@ export default function BodyFigure({ exercises, gender, settings }) {
       <div aria-live="polite" className="mt-2">
         {picked ? (
           <>
-            <b>{names[picked] || picked}: {data.sets[picked] ? t('u_body_sets', count(picked)) : t('u_body_none')}</b>
+            {PARTS[muscle] && (
+              <div className="part-chips">
+                <button type="button" aria-pressed={!part} onClick={() => setPicked(muscle)}>{t('u_part_all')}</button>
+                {PARTS[muscle].map((p) => (
+                  <button type="button" key={p} aria-pressed={part === p} onClick={() => setPicked(partId(muscle, p))}>
+                    <i style={{ background: colorOf(muscle, p) || GREY }} />{partName(partId(muscle, p), settings)}<b>{Math.round(data.parts[partId(muscle, p)] || 0)}</b>
+                  </button>
+                ))}
+              </div>
+            )}
+            <b>{pickedName}: {pickedSets ? t('u_body_sets', Math.round(pickedSets)) : t('u_body_none')}</b>
             <div className="ustrip mt-2">
               {(data.names[picked] || []).map((ex) => <div key={ex.id} className="utile"><ExerciseImage exercise={ex} showName /><span>{ex.name}</span></div>)}
             </div>
-            <button type="button" className="ulink" onClick={() => setBrowse(picked)}>{t('u_body_exercises')}</button>
+            <button type="button" className="ulink" onClick={() => setBrowse(picked)}>{t(part ? 'u_part_browse' : 'u_body_exercises')}</button>
           </>
         ) : <p className="text-sm text-slate-600">{t('u_body_tap')}</p>}
       </div>
       <ul className="body-list">
         {trained.map((slug) => (
-          <li key={slug}><button type="button" aria-pressed={picked === slug} onClick={() => pick(slug)}><i style={{ background: colorOf(slug) }} />{names[slug] || slug}<b>{count(slug)}</b></button></li>
+          <li key={slug}><button type="button" aria-pressed={muscle === slug} onClick={() => pick(slug)}><i style={{ background: colorOf(slug) }} />{names[slug] || slug}<b>{count(slug)}</b></button></li>
         ))}
       </ul>
-      {browse && <MuscleExercises muscle={browse} title={names[browse] || browse} onClose={() => setBrowse('')} />}
+      {browse && (
+        <MuscleExercises muscle={browse.split('.')[0]} part={browse.split('.')[1]} userId={userId} settings={settings}
+          title={browse.includes('.') ? partName(browse, settings) : names[browse] || browse} onClose={() => setBrowse('')} />
+      )}
       {mode === '3d' && <p className="mt-2 text-[11px] leading-relaxed text-slate-500">{t('u_body_credit')}</p>}
     </div>
   );
 }
 
-function Flat({ female, colorOf, picked, onPick, names }) {
+export function Flat({ female, colorOf, picked = '', onPick = () => {}, names = {}, small = false }) {
   const t = useLang();
   const [figures, setFigures] = useState(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => { import('./body2d.json').then((m) => setFigures(m.default)).catch(() => setFailed(true)); }, []);
+  const uid = useId().replace(/:/g, '');
+  const keys = female ? ['femaleFront', 'femaleBack'] : ['maleFront', 'maleBack'];
+  const splits = useMemo(() => figures && keys.map((key) => splitFigure(figures[key], key.endsWith('Back'))), [figures, female]);
   if (failed) return <p className="py-8 text-center text-sm">{t('u_body_failed')}</p>;
   if (!figures) return <p className="py-8 text-center text-sm">{t('loading')}</p>;
-  const keys = female ? ['femaleFront', 'femaleBack'] : ['maleFront', 'maleBack'];
   return (
-    <div className="body-flat">
-      {keys.map((key) => {
+    <div className={`body-flat ${small ? 'small' : ''}`}>
+      {keys.map((key, side) => {
         const figure = figures[key];
         return (
           <svg key={key} viewBox={figure.viewBox} role="img" aria-label={t(key.endsWith('Front') ? 'u_body_front' : 'u_body_back')}>
             <path d={figure.sil} fill="#4a5465" />
-            {figure.parts.map((part, i) => {
-              const id = `${key}-${i}`;
-              const color = part.slug === 'hair' ? '#2f3341' : colorOf(part.slug) || GREY;
+            {figure.parts.map((shape, i) => {
+              const id = `${uid}-${key}-${i}`;
+              const { slug } = shape;
+              const regions = splits[side][i];
+              const whole = !regions || !regions[0].poly;
+              const only = whole ? regions?.[0].part || '' : '';
+              const fill = (p) => (slug === 'hair' ? '#2f3341' : colorOf(slug, p) || GREY);
               return (
-                <g key={id} opacity={picked && picked !== part.slug ? 0.55 : 1} onClick={() => onPick(part.slug)}>
-                  <title>{names[part.slug] || part.slug}</title>
-                  {part.g && (
-                    <linearGradient id={id} gradientUnits="userSpaceOnUse" x1={part.g[0]} y1={part.g[1]} x2={part.g[2]} y2={part.g[3]}>
+                <g key={id} opacity={whole && dimmed(picked, slug, only) ? 0.5 : 1} onClick={whole ? () => onPick(slug, only) : undefined}>
+                  <title>{names[slug] || slug}</title>
+                  {shape.g && (
+                    <linearGradient id={id} gradientUnits="userSpaceOnUse" x1={shape.g[0]} y1={shape.g[1]} x2={shape.g[2]} y2={shape.g[3]}>
                       <stop stopColor="#1a2130" stopOpacity=".42" /><stop offset=".32" stopColor="#fff" stopOpacity=".16" /><stop offset=".6" stopColor="#1a2130" stopOpacity="0" /><stop offset="1" stopColor="#1a2130" stopOpacity=".42" />
                     </linearGradient>
                   )}
-                  <path d={part.d} fill={color} stroke="#4a5465" strokeWidth="2.6" />
-                  {part.g && (
+                  <path d={shape.d} fill={whole ? fill(only) : GREY} />
+                  {!whole && (
                     <>
-                      <path d={part.d} fill={`url(#${id})`} />
-                      <path d={part.f} fill="none" stroke="#1a2130" strokeOpacity=".3" strokeWidth="2" />
-                      <path d={part.f} fill="none" transform="translate(2.4 .8)" stroke="#fff" strokeOpacity=".22" strokeWidth="1.6" />
+                      <clipPath id={`${id}c`}><path d={shape.d} /></clipPath>
+                      <g clipPath={`url(#${id}c)`}>
+                        {regions.map((r) => (
+                          <polygon key={r.part} points={r.poly} fill={fill(r.part)} opacity={dimmed(picked, slug, r.part) ? 0.5 : 1}
+                            stroke="#4a5465" strokeWidth="2.6" onClick={() => onPick(slug, r.part)} />
+                        ))}
+                      </g>
                     </>
                   )}
+                  {shape.g && (
+                    <g pointerEvents="none">
+                      <path d={shape.d} fill={`url(#${id})`} />
+                      <path d={shape.f} fill="none" stroke="#1a2130" strokeOpacity=".3" strokeWidth="2" />
+                      <path d={shape.f} fill="none" transform="translate(2.4 .8)" stroke="#fff" strokeOpacity=".22" strokeWidth="1.6" />
+                    </g>
+                  )}
+                  <path d={shape.d} fill="none" stroke="#4a5465" strokeWidth="2.6" pointerEvents="none" />
                 </g>
               );
             })}
@@ -222,9 +251,10 @@ async function buildViewer(box, onProgress, handlers) {
   };
   const need = () => { if (!frame) frame = requestAnimationFrame(render); };
   const paint = (colorOf, picked) => {
-    const table = m.parts.map(([, slug, bone]) => {
-      const color = colorOf(slug);
-      const dim = picked && picked !== slug;
+    const table = m.parts.map(([name, slug, bone]) => {
+      const piece = modelPart(name, slug);
+      const color = colorOf(slug, piece);
+      const dim = dimmed(picked, slug, piece);
       if (bone) return [0, 0, 0, 90];
       if (!color) return [0, 0, 0, dim ? 140 : 0];
       const n = parseInt(color.slice(1), 16);
@@ -269,7 +299,10 @@ async function buildViewer(box, onProgress, handlers) {
     const ray = new T.Raycaster();
     ray.setFromCamera(new T.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, 1 - ((e.clientY - rect.top) / rect.height) * 2), camera);
     const hit = ray.intersectObject(mesh)[0];
-    if (hit) handlers.current.pick(m.parts[part[hit.face.a]][1]);
+    if (hit) {
+      const [name, slug] = m.parts[part[hit.face.a]];
+      handlers.current.pick(slug, modelPart(name, slug));
+    }
   };
   canvas.onkeydown = (e) => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { yaw += e.key === 'ArrowLeft' ? -0.3 : 0.3; need(); e.preventDefault(); } };
   const resize = new ResizeObserver(need);

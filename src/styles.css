@@ -1747,3 +1747,18 @@ body.finish-open .app-taskbar { display: none; }
 @keyframes finish-draw { from { stroke-dashoffset: 20; } to { stroke-dashoffset: 0; } }
 @keyframes finish-rise { from { transform: translateY(16px); opacity: 0; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .ex-img-gif { transition: none; } .finish-check.run, .finish-check.run path, .finish-pr.run { animation: none; } }
+
+/* Phần cơ */
+.part-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.part-chips button { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 4px 12px; border-radius: 999px; border: 1px solid #cbd5e1; background: #fff; font-size: 13px; font-weight: 700; }
+.part-chips button[aria-pressed='true'] { border-color: #0f766e; background: #ccfbf1; }
+.part-chips i { width: 10px; height: 10px; border-radius: 50%; }
+.part-chips b { color: #475569; }
+.part-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.part-tags span { padding: 1px 8px; border-radius: 999px; background: #ffedd5; color: #9a3412; font-size: 11px; font-weight: 800; }
+.part-missing { margin-top: 10px; font-size: 14px; font-weight: 700; }
+.part-item > small { display: block; font-size: 12px; color: #475569; }
+.part-item .lib-add { margin-top: 4px; width: 100%; }
+.part-preview { margin-bottom: 12px; }
+.body-flat.small svg { max-height: 190px; }
+.part-edit { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }

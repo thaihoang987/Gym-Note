@@ -320,6 +320,15 @@ export function migrate() {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS exercise_parts (
+      user_id INTEGER NOT NULL,
+      exercise_id TEXT NOT NULL,
+      parts TEXT NOT NULL,
+      PRIMARY KEY (user_id, exercise_id),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (exercise_id) REFERENCES exercises(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS exercise_set_manual (
       user_id INTEGER NOT NULL,
       exercise_id TEXT NOT NULL,

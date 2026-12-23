@@ -64,7 +64,10 @@ export const upgradeTranslations = {
     u_fin_offline: 'Sẽ đồng bộ khi có mạng', u_fin_pr_label: 'Kỷ lục mới', u_fin_pr_count: (n) => `và ${n} kỷ lục khác`,
     u_fin_up_of: (a, b) => `${a} trên ${b} bài tiến bộ`, u_share_preview: 'Ảnh chia sẻ', u_share_feed: 'Bài đăng 4:5',
     u_share_story: 'Story 9:16', u_download: 'Tải ảnh', u_share_now: 'Chia sẻ ảnh',
-    u_tap_to_play: 'Chạm ảnh để xem động tác'
+    u_tap_to_play: 'Chạm ảnh để xem động tác',
+    u_part_all: 'Cả nhóm', u_part_browse: 'Xem bài cho phần này', u_part_note: 'Phân theo tên bài và kiểu động tác. Phần ghi ở đây là phần ăn nhiều, không phải chỉ ăn phần đó.',
+    u_part_empty: 'Chưa có bài nào cho phần này.', u_part_last: (v) => `Lần trước: ${v}`, u_part_added: 'Đã thêm', u_part_week: '7 ngày qua chưa có bài chính cho:',
+    u_part_missing: (v) => `Nhóm bài này chưa có: ${v}`, u_part_edit: 'Sửa phần cơ', u_part_done: 'Xong', u_part_auto: 'Tự nhận theo tên bài', u_part_unknown: 'Chưa rõ phần cơ'
   },
   'en-US': {
     u_close: 'Close', u_undo: 'Undo', u_back: 'Back', u_save: 'Save', u_edit: 'Edit', u_delete: 'Delete', u_saved: 'Saved',
@@ -130,6 +133,9 @@ export const upgradeTranslations = {
     u_fin_offline: 'Will sync when you are online', u_fin_pr_label: 'New record', u_fin_pr_count: (n) => `and ${n} more records`,
     u_fin_up_of: (a, b) => `${a} of ${b} exercises improved`, u_share_preview: 'Share image', u_share_feed: 'Post 4:5',
     u_share_story: 'Story 9:16', u_download: 'Download', u_share_now: 'Share image',
-    u_tap_to_play: 'Tap a picture to see the movement'
+    u_tap_to_play: 'Tap a picture to see the movement',
+    u_part_all: 'Whole group', u_part_browse: 'Exercises for this part', u_part_note: 'Sorted by exercise name and movement. It means the part worked most, not the only one.',
+    u_part_empty: 'No exercise for this part yet.', u_part_last: (v) => `Last time: ${v}`, u_part_added: 'Added', u_part_week: 'No main exercise in 7 days for:',
+    u_part_missing: (v) => `This group has nothing for: ${v}`, u_part_edit: 'Edit muscle parts', u_part_done: 'Done', u_part_auto: 'Detect from the name', u_part_unknown: 'Muscle part unknown'
   }
 };

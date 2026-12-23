@@ -648,6 +648,7 @@ function readExportTables(userId) {
     bodyCompositions: all('SELECT * FROM body_composition_logs WHERE user_id = ? ORDER BY logged_at', [userId]),
     bodyMetricRanges: all('SELECT * FROM body_metric_ranges WHERE user_id = ?', [userId]),
     manualSets: all('SELECT * FROM exercise_set_manual WHERE user_id = ? ORDER BY exercise_id, set_index', [userId]),
+    exerciseParts: all('SELECT * FROM exercise_parts WHERE user_id = ?', [userId]),
     uploads: readUserUploadedFiles(userId)
   };
 }
@@ -2754,6 +2755,42 @@ app.put('/api/exercises/:id/manual-set', (req, res) => {
   res.json({ ok: true, setIndex, manualWeightKg, manualWeightLb });
 });
 
+// Phần cơ người dùng tự sửa cho từng bài, kèm mức tạ gần nhất để hiện trong danh sách bài theo phần cơ
+app.get('/api/exercise-parts', (req, res) => {
+  const userId = getUserId(req);
+  const overrides = Object.fromEntries(all('SELECT exercise_id, parts FROM exercise_parts WHERE user_id = ?', [userId])
+    .map((row) => [row.exercise_id, safeJsonParse(row.parts, [])]));
+  const last = {};
+  for (const row of all(`
+    SELECT wl.exercise_id, wl.weight_kg, wl.weight_unit, wl.reps, wl.completed_at
+    FROM workout_logs wl WHERE wl.user_id = ? AND wl.set_type <> 'warmup'
+    ORDER BY wl.completed_at, wl.id
+  `, [userId])) last[row.exercise_id] = { weightKg: row.weight_kg, unit: row.weight_unit, reps: row.reps, at: row.completed_at };
+  res.json({ overrides, last });
+});
+
+app.put('/api/exercises/:id/parts', (req, res) => {
+  const userId = getUserId(req);
+  if (!one('SELECT id FROM exercises WHERE id = ? AND (custom_user_id IS NULL OR custom_user_id = ?)', [req.params.id, userId])) return res.status(404).json({ error: 'Not found' });
+  const parts = cleanParts(req.body.parts);
+  if (parts.length) db.prepare('INSERT OR REPLACE INTO exercise_parts (user_id, exercise_id, parts) VALUES (?, ?, ?)').run(userId, req.params.id, JSON.stringify(parts));
+  else db.prepare('DELETE FROM exercise_parts WHERE user_id = ? AND exercise_id = ?').run(userId, req.params.id);
+  res.json({ ok: true, parts });
+});
+
+function cleanParts(value) {
+  const list = typeof value === 'string' ? safeJsonParse(value, []) : value;
+  return [...new Set((Array.isArray(list) ? list : []).map(String).filter((id) => /^[a-z]+\.[a-z]+$/.test(id)))].slice(0, 8);
+}
+
+function restoreExerciseParts(userId, rows) {
+  for (const row of rows || []) {
+    const parts = cleanParts(row.parts);
+    if (!parts.length || !one('SELECT id FROM exercises WHERE id = ?', [row.exercise_id])) continue;
+    db.prepare('INSERT OR IGNORE INTO exercise_parts (user_id, exercise_id, parts) VALUES (?, ?, ?)').run(userId, row.exercise_id, JSON.stringify(parts));
+  }
+}
+
 app.put('/api/exercises/:id/note', (req, res) => {
   const userId = getUserId(req);
   db.prepare(`
@@ -3193,6 +3230,7 @@ function importBackupData(userId, backup) {
         target_reps: note.target_reps ?? null, load_direction: normalizeLoadDirection(note.load_direction), updated_at: note.updated_at || undefined
       });
     }
+    restoreExerciseParts(userId, data.exerciseParts);
     for (const row of data.manualSets || []) {
       if (!one('SELECT id FROM exercises WHERE id = ?', [row.exercise_id])) continue;
       db.prepare('INSERT OR IGNORE INTO exercise_set_manual (user_id, exercise_id, set_index, manual_weight_kg, manual_weight_lb) VALUES (?, ?, ?, ?, ?)').run(userId, row.exercise_id, row.set_index, row.manual_weight_kg ?? null, row.manual_weight_lb ?? null);
@@ -3228,6 +3266,7 @@ function restoreAdminBackup(requesterId, backup) {
       for (const table of [
         'body_weight_logs',
         'exercise_notes',
+        'exercise_parts',
         'workout_logs',
         'workout_sessions',
         'routine_schedule_rules',
@@ -3247,6 +3286,7 @@ function restoreAdminBackup(requesterId, backup) {
       restoreUploadedFiles(data.uploads);
       for (const adminItem of data.adminData || []) {
         importBackupData(Number(adminItem.userId), { data: adminItem.data });
+        restoreExerciseParts(Number(adminItem.userId), adminItem.data?.exerciseParts);
       }
     } finally {
       db.pragma('foreign_keys = ON');

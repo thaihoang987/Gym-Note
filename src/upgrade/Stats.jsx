@@ -35,7 +35,7 @@ export function WeekBody({ userId, settings }) {
   const [data, setData] = useState(() => readApiCache(url));
   useEffect(() => { api(url).then(setData).catch(() => {}); }, [url]);
   if (!data?.last7) return null;
-  return <BodyFigure exercises={data.last7.exercises} gender={settings?.gender} settings={settings} />;
+  return <BodyFigure exercises={data.last7.exercises} gender={settings?.gender} settings={settings} userId={userId} />;
 }
 
 export function ExerciseHistory({ rows, unit, convert, settings }) {

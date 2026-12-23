@@ -35,3 +35,18 @@ test('the last admin stays, delete needs the name and can be undone, suspend sig
   await call('POST', `/api/members/${lan.id}/restore`, {});
   assert.equal((await srv.call('POST', '/api/login', { body: { username: 'lan', password: 'lan-pass-123' } })).status, 200);
 });
+
+test('muscle part overrides are saved per exercise and cleared by an empty list', async () => {
+  const { token } = await srv.login();
+  const ex = await srv.call('POST', '/api/exercises/custom', { token, body: { name: 'Part test press', target: 'pectorals', equipment: 'barbell' } });
+  const put = await srv.call('PUT', `/api/exercises/${ex.data.id}/parts`, { token, body: { parts: ['chest.lower', 'drop table'] } });
+  assert.deepEqual(put.data.parts, ['chest.lower']);
+  let got = await srv.call('GET', '/api/exercise-parts', { token });
+  assert.deepEqual(got.data.overrides[ex.data.id], ['chest.lower']);
+  const backup = await srv.call('GET', '/api/backup', { token });
+  assert.ok(JSON.stringify(backup.data).includes('exerciseParts'));
+  await srv.call('PUT', `/api/exercises/${ex.data.id}/parts`, { token, body: { parts: [] } });
+  got = await srv.call('GET', '/api/exercise-parts', { token });
+  assert.equal(got.data.overrides[ex.data.id], undefined);
+  assert.equal((await srv.call('PUT', '/api/exercises/nope/parts', { token, body: { parts: [] } })).status, 404);
+});
