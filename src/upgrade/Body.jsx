@@ -192,10 +192,14 @@ async function buildViewer(box, onProgress, handlers) {
   scene.add(pivot);
   const camera = new T.PerspectiveCamera(24, 1, 0.1, 20);
   const renderer = new T.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power' });
-  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1));
   renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const canvas = renderer.domElement;
   canvas.tabIndex = 0;
+  // Cỡ hiển thị do CSS giữ; bộ đệm vẽ (to hơn theo mật độ điểm ảnh) không được làm giãn trang
+  canvas.style.width = '100%';
+  canvas.style.height = '470px';
+  let drawnWidth = 0;
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', '3D');
   let yaw = -0.35; let zoom = 1; let frame = 0; let slow = 0; let seen = 0; let last = 0; let down = null;
@@ -204,10 +208,13 @@ async function buildViewer(box, onProgress, handlers) {
     frame = 0;
     const width = box.clientWidth || 0;
     if (!width) return;
-    const height = 470;
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
+    // Chỉ cấp lại bộ đệm khi bề rộng đổi: làm mỗi khung hình thì xoay bị giật
+    if (width !== drawnWidth) {
+      drawnWidth = width;
+      renderer.setSize(width, 470, false);
+      camera.aspect = width / 470;
+      camera.updateProjectionMatrix();
+    }
     pivot.rotation.y = yaw;
     camera.position.set(0, zoom > 1 ? 1.22 : 0.87, 4.35 / zoom);
     camera.lookAt(0, zoom > 1 ? 1.22 : 0.87, 0);

@@ -1729,7 +1729,8 @@ body.finish-open .app-taskbar { display: none; }
 .body-flat { display: flex; gap: 8px; margin-top: 10px; }
 .body-flat svg { flex: 1; min-width: 0; height: auto; max-height: 480px; }
 .body-flat g { cursor: pointer; }
-.body-solid canvas { display: block; touch-action: pan-y; cursor: grab; }
+.body-solid { width: 100%; min-width: 0; overflow: hidden; }
+.body-solid canvas { display: block; max-width: 100%; touch-action: pan-y; cursor: grab; }
 .body-scale { display: flex; align-items: center; justify-content: center; gap: 3px; margin-top: 8px; font-size: 12px; color: #475569; }
 .body-scale i { width: 24px; height: 10px; border-radius: 3px; }
 .body-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
